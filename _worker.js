@@ -1,17 +1,28 @@
 /**
- * WarpGate v1.2.0 — Industrial Production Edition
- * (Unified WARP + OpenGate Dual-Hop · Pin/Ban Board · Weekly Health Report · Sub Preview · Fiber Runner Arcade)
+ * WarpGate v1.2.1 — Industrial Production Edition
+ * (Unified WARP + OpenGate Dual-Hop · OpenVPN Handshake Probe · Graceful WARP-Only Fallback · Arcade Runner)
  *
- * 必需绑定：KV Namespace ("KV") · Secret/Env ("ADMIN", >= 8 位)
- * 可选：ADMIN_PATH · VPNGATE_MIRROR_URL · EMAIL + ALERT_FROM + ALERT_TO · Cron "0 *\/3 * * *"
- * Compatibility Date: >= 2024-09-01
+ * 必需绑定：
+ *   - KV Namespace: KV
+ *   - Secret / Env: ADMIN (后台强密码，强制 >= 8 位)
+ * 可选环境变量 / 绑定：
+ *   - Env: ADMIN_PATH (自定义后台路径，默认 /admin；设置后前台源码不暴露任何线索)
+ *   - Env: WARP_REG_EXTRA (自定义 WARP 注册端点/反代，逗号分隔)
+ *   - Env: VPNGATE_MIRROR_URL (备用 VPN Gate CSV 镜像，逗号分隔)
+ *   - Send Email Binding: EMAIL + Env ALERT_FROM + Env ALERT_TO
+ * 可选触发器 / 建议：
+ *   - Cron Trigger: "0 *\/3 * * *"
+ *   - Email Routing Rule: warpgate@yourdomain.com -> Send to this Worker
+ *   - Compatibility Date: >= 2024-09-01
+ *   - Cloudflare WAF Rate Limiting: 对 /api/* 设置 10s 内超过 10 次拦截
  */
 
 const APP_NAME = 'WarpGate';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
+// 保留 2026 年实测有效的 4 条黄金注册端点，按新到旧顺序降级
 const REG_ENDPOINTS = [
   { base: 'https://api.cloudflareclient.com', ver: 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' },
   { base: 'https://api.cloudflareclient.com', ver: 'v0a4471', clientVer: 'a-6.35-4471', ua: 'WARP for Android' },
@@ -61,6 +72,7 @@ const BACKUP_INTERVAL_MS = 7 * 86400 * 1000;
 const CRON_ALERT_THROTTLE_MS = 86400 * 1000;
 const ROTATE_BUCKET_MS = 6 * 3600 * 1000;
 const FETCH_TIMEOUT_MS = 12000;
+const MAX_CSV_BYTES = 8 * 1024 * 1024;
 const MAX_JSON_BYTES = 65536;
 const MAX_UPLOAD_BYTES = 524288;
 const MAX_STORED_CANDIDATES = 48;
@@ -263,10 +275,8 @@ function sanitizePublicStatsForView(raw) {
 async function getPublicStatsCached(env) {
   const now = Date.now();
   if (PUBLIC_STATS_CACHE.data && now - PUBLIC_STATS_CACHE.ts < PUBLIC_STATS_TTL_MS) return PUBLIC_STATS_CACHE.data;
-  try {
-    const clean = sanitizePublicStatsForView(await env.KV.get(KV_KEYS.PUBLIC_STATS, 'json'));
-    PUBLIC_STATS_CACHE = { ts: now, data: clean }; return clean;
-  } catch (e) { console.error('[WarpGate publicStats]', e?.message || e); return PUBLIC_STATS_CACHE.data || null; }
+  try { const clean = sanitizePublicStatsForView(await env.KV.get(KV_KEYS.PUBLIC_STATS, 'json')); PUBLIC_STATS_CACHE = { ts: now, data: clean }; return clean; }
+  catch (e) { console.error('[WarpGate publicStats]', e?.message || e); return PUBLIC_STATS_CACHE.data || null; }
 }
 async function bumpWeekly(env, field) {
   try {
@@ -358,7 +368,7 @@ export default {
         }
         if (path === '/api/pool/refresh' && method === 'POST') {
           const pool = await refreshPool(env);
-          ctx.waitUntil(sendSecurityAlert(env, request, 'OpenGate 节点池已手动刷新', `缓存 ${pool.nodes.length} 节点（TCP 存活 ${pool.tcpAlive}/${pool.tcpProbed}）。`));
+          ctx.waitUntil(sendSecurityAlert(env, request, 'OpenGate 节点池已手动刷新', `缓存 ${pool.nodes.length} 节点（存活 ${pool.tcpAlive}/${pool.tcpProbed}）。`));
           return jsonResp({ ok: true, count: pool.nodes.length, tcpProbed: pool.tcpProbed, tcpAlive: pool.tcpAlive, countries: pool.countries, updatedAt: pool.updatedAt });
         }
         if (path === '/api/pool/upload' && method === 'POST') return await handlePoolUpload(request, env);
@@ -416,11 +426,11 @@ export default {
       try {
         const [wg, mq, existingPool] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json')]);
         if (!isValidWgCred(wg)) {
-          try { await env.KV.put(KV_KEYS.WG, JSON.stringify(await registerWireGuard())); notes.push('WireGuard 凭证缺失，已自动补注册。'); }
+          try { await env.KV.put(KV_KEYS.WG, JSON.stringify(await registerWireGuard(env))); notes.push('WireGuard 凭证缺失，已自动补注册。'); }
           catch (e) { hadError = true; notes.push(`WG 补注册失败: ${e.message}`); console.error('[WarpGate cron wg]', e?.message || e); }
         }
         if (!isValidMasqueCred(mq)) {
-          try { await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(await registerMasque())); notes.push('MASQUE 凭证缺失，已自动补注册。'); }
+          try { await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(await registerMasque(env))); notes.push('MASQUE 凭证缺失，已自动补注册。'); }
           catch (e) { hadError = true; notes.push(`MASQUE 补注册失败: ${e.message}`); console.error('[WarpGate cron mq]', e?.message || e); }
         }
         const isFreshExternal = existingPool?.source === 'gh-actions-sync' && existingPool?.ts && (Date.now() - existingPool.ts < 2.5 * 3600 * 1000);
@@ -459,11 +469,11 @@ export default {
           const [wg, mq, pool, settings, audit] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), getSettings(env, ''), env.KV.get(KV_KEYS.AUDIT, 'json')]);
           await sendMail(env, {
             subject: `[${APP_NAME}] 状态回复`,
-            text: [`${APP_NAME} v${APP_VERSION}`, `时间：${new Date().toISOString()}`, `WARP 载体：WG=${isValidWgCred(wg) ? '就绪' : '缺'} | MASQUE=${isValidMasqueCred(mq) ? '就绪' : '缺'} | 批次 #${settings.seedEpoch}`, `OpenGate 池：${Array.isArray(pool?.nodes) ? pool.nodes.length : 0} 节点 (TCP ${pool?.tcpAlive || 0}/${pool?.tcpProbed || 0})`, `最近拉取：${audit ? `${audit.time} | ${audit.ip} | ${audit.ua}` : '暂无'}`].join('\n'),
+            text: [`${APP_NAME} v${APP_VERSION}`, `时间：${new Date().toISOString()}`, `WARP 载体：WG=${isValidWgCred(wg) ? '就绪' : '缺'} | MASQUE=${isValidMasqueCred(mq) ? '就绪' : '缺'} | 批次 #${settings.seedEpoch}`, `OpenGate 池：${Array.isArray(pool?.nodes) ? pool.nodes.length : 0} 节点 (存活 ${pool?.tcpAlive || 0}/${pool?.tcpProbed || 0})`, `最近拉取：${audit ? `${audit.time} | ${audit.ip} | ${audit.ua}` : '暂无'}`].join('\n'),
           });
         } else if (cmd === 'refresh') {
           const pool = await refreshPool(env);
-          await sendMail(env, { subject: `[${APP_NAME}] 已刷新落地池 (${pool.nodes.length})`, text: `TCP 存活 ${pool.tcpAlive}/${pool.tcpProbed} · 国家：${pool.countries.join(', ')}` });
+          await sendMail(env, { subject: `[${APP_NAME}] 已刷新落地池 (${pool.nodes.length})`, text: `存活 ${pool.tcpAlive}/${pool.tcpProbed} · 国家：${pool.countries.join(', ')}` });
         } else if (cmd === 'rotate') {
           const cur = await getSettings(env, ''), next = { ...cur, seedEpoch: cur.seedEpoch + 1 };
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(next));
@@ -505,7 +515,10 @@ function ensureSec1P256(keyB64) {
 }
 function isValidB64(s) { if (typeof s !== 'string' || s.length < 16) return false; try { atob(s); return true; } catch { return false; } }
 function isValidWgCred(c) { return Boolean(c && isValidB64(c.privateKey) && isValidB64(c.peerPublicKey) && typeof c.ipv4 === 'string' && c.ipv4.includes('.')); }
-function isValidMasqueCred(c) { return Boolean(c && typeof c.privateKey === 'string' && normalizePemKey(c.privateKey).length > 32 && typeof c.peerPublicKey === 'string' && normalizePemKey(c.peerPublicKey).length > 32 && typeof c.ipv4 === 'string' && c.ipv4.includes('.')); }
+function isValidMasqueCred(c) {
+  const pub = normalizePemKey(c?.peerPublicKey);
+  return Boolean(c && typeof c.privateKey === 'string' && normalizePemKey(c.privateKey).length > 32 && pub.length > 32 && pub !== DEFAULT_WG_PEER_PUB && typeof c.ipv4 === 'string' && c.ipv4.includes('.'));
+}
 async function generateX25519Pair() {
   try {
     const kp = /** @type {CryptoKeyPair} */ (await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']));
@@ -520,12 +533,25 @@ async function generateP256Pair() {
   const pubBuf = /** @type {ArrayBuffer} */ (await crypto.subtle.exportKey('spki', kp.publicKey));
   return { privateKey: ensureSec1P256(bytesToB64(new Uint8Array(privBuf))), publicKey: bytesToB64(new Uint8Array(pubBuf)) };
 }
-async function cfRegPost(bodyObj) {
-  const order = [...REG_ENDPOINTS]; let lastErr = '';
+async function cfRegPost(bodyObj, env) {
+  const extra = String(env?.WARP_REG_EXTRA || '').split(/[,\s]+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s)).map((u) => {
+    const clean = u.replace(/\/+$/, ''), m = clean.match(/^(https?:\/\/[^/]+)(?:\/(v0[ai]\w+))?/i);
+    return m ? { base: m[1], ver: m[2] || 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' } : null;
+  }).filter(Boolean);
+  const order = [...extra, ...REG_ENDPOINTS]; let lastErr = '';
   for (const ep of order) {
     try {
-      const res = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg`, { method: 'POST', headers: { 'User-Agent': ep.ua, 'CF-Client-Version': ep.clientVer, 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify(bodyObj) });
-      if (!res.ok) { lastErr = `${ep.ver} HTTP ${res.status}`; continue; }
+      const headers = { 'User-Agent': ep.ua, 'Content-Type': 'application/json; charset=UTF-8' };
+      if (ep.clientVer) headers['CF-Client-Version'] = ep.clientVer;
+      const res = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg`, { method: 'POST', headers, body: JSON.stringify(bodyObj) });
+      if (!res.ok) {
+        lastErr = `${ep.ver} HTTP ${res.status}`;
+        if (res.status === 429 || res.status >= 500) {
+          const ra = parseInt(res.headers.get('Retry-After') || '0', 10);
+          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(2000, ra * 1000) : 350));
+        }
+        continue;
+      }
       const data = await res.json(), obj = data.result || data;
       if (obj?.id && obj?.token) return { obj, ep };
       lastErr = `${ep.ver} invalid response`;
@@ -533,34 +559,41 @@ async function cfRegPost(bodyObj) {
   }
   throw new Error(`WARP 注册失败（或可导入 ZeroWARP JSON）：${lastErr}`);
 }
-async function registerWireGuard() {
+async function registerWireGuard(env) {
   const keys = await generateX25519Pair();
-  const { obj } = await cfRegPost({ key: keys.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() });
+  const { obj } = await cfRegPost({ key: keys.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() }, env);
   const peer = obj?.config?.peers?.[0] || {}, addrs = obj?.config?.interface?.addresses || {};
   let resArr = [0, 0, 0]; try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch { }
   const cred = { deviceId: obj.id, token: obj.token, privateKey: keys.privateKey, publicKey: keys.publicKey, peerPublicKey: peer.public_key || DEFAULT_WG_PEER_PUB, ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', reserved: resArr, updatedAt: new Date().toISOString() };
   if (!isValidWgCred(cred)) throw new Error('注册返回的 WireGuard 凭证不完整');
   return cred;
 }
-async function registerMasque() {
+async function registerMasque(env) {
   const dummyWg = await generateX25519Pair();
-  const { obj, ep } = await cfRegPost({ key: dummyWg.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() });
+  const { obj, ep } = await cfRegPost({ key: dummyWg.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() }, env);
   const ec = await generateP256Pair();
-  const patchRes = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg/${obj.id}`, { method: 'PATCH', headers: { 'User-Agent': ep.ua, 'CF-Client-Version': ep.clientVer, 'Content-Type': 'application/json; charset=UTF-8', Authorization: `Bearer ${obj.token}` }, body: JSON.stringify({ key: ec.publicKey, key_type: 'secp256r1', tunnel_type: 'masque' }) });
-  if (!patchRes.ok) throw new Error(`MASQUE 升级失败 HTTP ${patchRes.status}`);
+  const patchHeaders = { 'User-Agent': ep.ua, 'Content-Type': 'application/json; charset=UTF-8', Authorization: `Bearer ${obj.token}` };
+  if (ep.clientVer) patchHeaders['CF-Client-Version'] = ep.clientVer;
+  let patchRes = null;
+  for (let i = 0; i < 2; i++) {
+    patchRes = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg/${obj.id}`, { method: 'PATCH', headers: patchHeaders, body: JSON.stringify({ key: ec.publicKey, key_type: 'secp256r1', tunnel_type: 'masque' }) });
+    if (patchRes.ok || (patchRes.status !== 429 && patchRes.status < 500)) break;
+    if (i === 0) await new Promise((r) => setTimeout(r, 400));
+  }
+  if (!patchRes || !patchRes.ok) throw new Error(`MASQUE 升级失败 HTTP ${patchRes ? patchRes.status : 'unknown'}`);
   const patchJson = await patchRes.json(), resObj = patchJson.result || patchJson, peer = resObj?.config?.peers?.[0] || {}, addrs = resObj?.config?.interface?.addresses || {};
   const cred = { deviceId: obj.id, token: obj.token, privateKey: ec.privateKey, publicKey: normalizePemKey(ec.publicKey), peerPublicKey: normalizePemKey(peer.public_key || ''), ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', updatedAt: new Date().toISOString() };
-  if (!isValidMasqueCred(cred)) throw new Error('注册返回的 MASQUE 凭证缺少 peerPublicKey');
+  if (!isValidMasqueCred(cred)) throw new Error('注册返回的 MASQUE 凭证缺少有效的服务端公钥');
   return cred;
 }
 async function handleWarpRegister(env, type) {
   const result = {};
-  if (type === 'all' || type === 'wg') { if (!PENDING.wg) PENDING.wg = registerWireGuard().finally(() => { PENDING.wg = null; }); const wg = await PENDING.wg; await env.KV.put(KV_KEYS.WG, JSON.stringify(wg)); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
-  if (type === 'all' || type === 'masque') { if (!PENDING.masque) PENDING.masque = registerMasque().finally(() => { PENDING.masque = null; }); const mq = await PENDING.masque; await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(mq)); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
+  if (type === 'all' || type === 'wg') { if (!PENDING.wg) PENDING.wg = registerWireGuard(env).finally(() => { PENDING.wg = null; }); const wg = await PENDING.wg; await env.KV.put(KV_KEYS.WG, JSON.stringify(wg)); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
+  if (type === 'all' || type === 'masque') { if (!PENDING.masque) PENDING.masque = registerMasque(env).finally(() => { PENDING.masque = null; }); const mq = await PENDING.masque; await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(mq)); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
   return jsonResp({ ok: true, result });
 }
 
-/* ========================= 黑名单 / 置顶列表 / TCP 拨测 / 节点池 ========================= */
+/* ========================= 黑名单 / 置顶列表 / OpenVPN 握手拨测 / 节点池 ========================= */
 
 function isPrivateOrLocalServer(server) {
   const s = String(server || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -596,8 +629,7 @@ async function handleListMutate(request, env, kvKey, respField, maxLen, op) {
 }
 
 function applyPinsFirst(nodes, pinSet, maxCount, preferredCcs, protoFilter) {
-  const pf = String(protoFilter || 'all').toLowerCase();
-  const pinned = [], rest = [];
+  const pf = String(protoFilter || 'all').toLowerCase(), pinned = [], rest = [];
   for (const n of nodes) {
     if (pf !== 'all' && n.proto !== pf) continue;
     if (isNodeInSet(n, pinSet)) pinned.push(n);
@@ -605,9 +637,7 @@ function applyPinsFirst(nodes, pinSet, maxCount, preferredCcs, protoFilter) {
   }
   pinned.sort((a, b) => (Number(b.rank) || 0) - (Number(a.rank) || 0));
   const out = pinned.slice(0, maxCount);
-  if (out.length < maxCount) {
-    out.push(...selectBalancedNodes(rest, preferredCcs, maxCount - out.length, 'all'));
-  }
+  if (out.length < maxCount) out.push(...selectBalancedNodes(rest, preferredCcs, maxCount - out.length, 'all'));
   return out;
 }
 
@@ -618,16 +648,40 @@ async function loadSocketConnect() {
     return typeof mod?.connect === 'function' ? mod.connect : null;
   } catch { return null; }
 }
-async function probeTcpOne(connectFn, host, port) {
+
+/**
+ * 真实探测：TCP 握手 + 无 tls-auth/tls-crypt 节点发送 16B OpenVPN HARD_RESET_CLIENT_V2 验真
+ */
+async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
   if (!connectFn || !host || port === 25 || port < 1 || port > 65535) return { tcpOk: null, tcpRttMs: null };
   let socket = null, timer = null; const t0 = Date.now();
   try {
     socket = connectFn({ hostname: host, port });
-    await Promise.race([socket.opened, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), TCP_PROBE_TIMEOUT_MS); })]);
+    const timeoutP = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), TCP_PROBE_TIMEOUT_MS); });
+    await Promise.race([socket.opened, timeoutP]);
+    if (!hasTlsWrap && socket.writable && socket.readable) {
+      const pkt = new Uint8Array(16);
+      pkt[0] = 0x00; pkt[1] = 0x0e; pkt[2] = 0x38;
+      crypto.getRandomValues(pkt.subarray(3, 11));
+      const writer = socket.writable.getWriter();
+      await Promise.race([writer.write(pkt), timeoutP]);
+      writer.releaseLock();
+      const reader = socket.readable.getReader();
+      let acc = new Uint8Array(0);
+      for (let k = 0; k < 3 && acc.length < 3; k++) {
+        const { value, done } = await Promise.race([reader.read(), timeoutP]);
+        if (done || !value) break;
+        const merged = new Uint8Array(acc.length + value.length);
+        merged.set(acc); merged.set(value, acc.length); acc = merged;
+      }
+      reader.releaseLock();
+      if (acc.length < 3 || (acc[2] & 0xf8) !== 0x40) return { tcpOk: false, tcpRttMs: null };
+    }
     return { tcpOk: true, tcpRttMs: Math.max(1, Date.now() - t0) };
   } catch { return { tcpOk: false, tcpRttMs: null }; }
   finally { if (timer) clearTimeout(timer); if (socket) { try { socket.close().catch(() => { }); } catch { } } }
 }
+
 async function probePoolTcp(nodes) {
   const connectFn = await loadSocketConnect();
   if (!connectFn) return { nodes, probed: 0, alive: 0, skipped: true };
@@ -635,7 +689,7 @@ async function probePoolTcp(nodes) {
   let probed = 0, alive = 0;
   for (let i = 0; i < tcpTargets.length; i += TCP_PROBE_CONCURRENCY) {
     const batch = tcpTargets.slice(i, i + TCP_PROBE_CONCURRENCY);
-    const results = await Promise.all(batch.map((n) => probeTcpOne(connectFn, n.server, n.port)));
+    const results = await Promise.all(batch.map((n) => probeTcpOne(connectFn, n.server, n.port, Boolean(n.taRef || n.tcRef || n.tcv2Ref))));
     for (let j = 0; j < batch.length; j++) {
       const r = results[j]; if (r.tcpOk === null) continue;
       probed++; batch[j].tcpOk = r.tcpOk; batch[j].tcpRttMs = r.tcpRttMs; if (r.tcpOk) alive++; batch[j].rank = scoreNode(batch[j]);
@@ -644,6 +698,7 @@ async function probePoolTcp(nodes) {
   const filtered = nodes.filter((n) => n.tcpOk !== false);
   return { nodes: filtered.length >= 8 ? filtered : nodes, probed, alive, skipped: false };
 }
+
 function buildPublicStats(pool) {
   const byCc = {};
   for (const n of (pool.nodes || [])) {
@@ -659,10 +714,12 @@ function buildPublicStats(pool) {
   const rawBlobEst = (pool.nodes || []).length * 3, storedBlobs = Object.keys(pool.blobs || {}).length;
   return { version: 1, updatedAt: pool.updatedAt, poolCount: (pool.nodes || []).length, totalParsed: pool.totalParsed || 0, tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, blobDedupPct: rawBlobEst > 0 ? Math.max(0, Math.round((1 - storedBlobs / rawBlobEst) * 100)) : 0, countries };
 }
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
   const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try { return await fetch(url, { ...options, signal: ctrl.signal }); } finally { clearTimeout(timer); }
 }
+
 async function fetchCsvWithRetry(sources) {
   let lastErr = 'no sources';
   for (const src of sources) {
@@ -670,7 +727,10 @@ async function fetchCsvWithRetry(sources) {
       try {
         const res = await fetchWithTimeout(src, { method: 'GET', headers: { 'User-Agent': `${APP_NAME}/${APP_VERSION}`, Accept: 'text/plain,text/csv,*/*' } });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cl = parseInt(res.headers.get('content-length') || '0', 10);
+        if (cl > MAX_CSV_BYTES) throw new Error('CSV 体积异常超出 8MB 上限');
         const text = await res.text();
+        if (text.length > MAX_CSV_BYTES) throw new Error('CSV 实际体积超出 8MB 上限');
         if (!text || !text.includes('OpenVPN_ConfigData_Base64') || text.trim().startsWith('<')) throw new Error('非有效 CSV');
         return { csv: text, source: src };
       } catch (e) { lastErr = `${src} (#${attempt + 1}): ${e.message}`; if (attempt === 0) await new Promise((r) => setTimeout(r, 1200)); }
@@ -678,6 +738,7 @@ async function fetchCsvWithRetry(sources) {
   }
   throw new Error(`VPN Gate 上游不可用：${lastErr}`);
 }
+
 async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
   const extra = String(env?.VPNGATE_MIRROR_URL || '').split(/[,\s]+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s));
   const { csv, source } = await fetchCsvWithRetry([VPNGATE_API, ...extra]);
@@ -718,6 +779,7 @@ async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
   for (const n of picked) for (const rk of ['caRef', 'certRef', 'keyRef', 'taRef', 'tcRef', 'tcv2Ref']) if (n[rk] && blobs[n[rk]]) usedBlobs[n[rk]] = blobs[n[rk]];
   return { version: 2, source, updatedAt: new Date().toISOString(), ts: Date.now(), totalParsed: rawNodes.length, qualifiedCount: quality.length, countries: [...new Set(picked.map((n) => n.cc))].sort(), blobs: usedBlobs, nodes: picked };
 }
+
 /**
  * @param {any} env
  * @param {{ skipProbe?: boolean }} [opts]
@@ -751,6 +813,7 @@ async function refreshPool(env, opts = {}) {
   }
   return await PENDING.refresh;
 }
+
 async function handlePoolUpload(request, env) {
   const body = await safeJson(request, MAX_UPLOAD_BYTES);
   if (!body || !Array.isArray(body.nodes) || !body.blobs || typeof body.blobs !== 'object') return jsonResp({ error: '无效的节点池上传载荷' }, 400);
@@ -819,48 +882,29 @@ async function buildBackupObject(env, selfHost) {
 }
 
 async function sendBackupEmail(env, selfHost, reason) {
-  const [backup, pool, stats, weekly] = await Promise.all([
-    buildBackupObject(env, selfHost),
-    env.KV.get(KV_KEYS.POOL, 'json'),
-    env.KV.get(KV_KEYS.PUBLIC_STATS, 'json'),
-    env.KV.get(KV_KEYS.WEEKLY, 'json'),
-  ]);
+  const [backup, pool, stats, weekly] = await Promise.all([buildBackupObject(env, selfHost), env.KV.get(KV_KEYS.POOL, 'json'), env.KV.get(KV_KEYS.PUBLIC_STATS, 'json'), env.KV.get(KV_KEYS.WEEKLY, 'json')]);
   const dateStr = new Date().toISOString().slice(0, 10);
-  const top3 = (Array.isArray(pool?.nodes) ? [...pool.nodes] : []).sort((a, b) => (b.rank || 0) - (a.rank || 0)).slice(0, 3)
-    .map((n, i) => `  ${i + 1}. ${n.cc} ${n.proto.toUpperCase()} ${n.speedMbps}M / ${n.pingMs}ms / 活${n.seenCount || 1}轮 (分 ${n.rank})`);
-  const ccSummary = Object.keys(stats?.countries || {}).map((cc) => {
-    const b = stats.countries[cc];
-    const tcp = typeof b.tcpAliveRate === 'number' ? ` · TCP ${Math.round(b.tcpAliveRate * 100)}%` : '';
-    return `  - ${cc}: ${b.count} 节点 · 均速 ${b.avgMbps}M · 均延 ${b.avgPing}ms${tcp}`;
-  });
+  const top3 = (Array.isArray(pool?.nodes) ? [...pool.nodes] : []).sort((a, b) => (b.rank || 0) - (a.rank || 0)).slice(0, 3).map((n, i) => `  ${i + 1}. ${n.cc} ${n.proto.toUpperCase()} ${n.speedMbps}M / ${n.pingMs}ms / 活${n.seenCount || 1}轮 (分 ${n.rank})`);
+  const ccSummary = Object.keys(stats?.countries || {}).map((cc) => { const b = stats.countries[cc]; return `  - ${cc}: ${b.count} 节点 · 均速 ${b.avgMbps}M · 均延 ${b.avgPing}ms${typeof b.tcpAliveRate === 'number' ? ` · 存活 ${Math.round(b.tcpAliveRate * 100)}%` : ''}`; });
   const w = weekly || { since: dateStr, refreshOk: 0, refreshFail: 0, alerts: 0, subTicks: 0 };
   const textLines = [
-    `=== ${APP_NAME} v${APP_VERSION} 健康周报与全量备份 ===`,
-    `原因：${reason}`,
-    `时间：${backup.exportedAt}`,
-    '',
+    `=== ${APP_NAME} v${APP_VERSION} 健康周报与全量备份 ===`, `原因：${reason}`, `时间：${backup.exportedAt}`, '',
     '【凭证与池概况】',
     `  WARP 载体：WG=${isValidWgCred(backup.wg) ? '就绪' : '缺'} | MASQUE=${isValidMasqueCred(backup.masque) ? '就绪' : '缺'}`,
-    `  OpenGate 池：${Array.isArray(pool?.nodes) ? pool.nodes.length : 0} 节点 (TCP ${pool?.tcpAlive || 0}/${pool?.tcpProbed || 0} 存活) · 去重省流 ${stats?.blobDedupPct || 0}%`,
-    `  置顶：${backup.pins.length} 条 | 黑名单：${backup.bans.length} 条`,
-    '',
+    `  OpenGate 池：${Array.isArray(pool?.nodes) ? pool.nodes.length : 0} 节点 (存活 ${pool?.tcpAlive || 0}/${pool?.tcpProbed || 0}) · 去重省流 ${stats?.blobDedupPct || 0}%`,
+    `  置顶：${backup.pins.length} 条 | 黑名单：${backup.bans.length} 条`, '',
     '【本周运行计数】',
     `  刷新成功：${w.refreshOk || 0} | 刷新失败：${w.refreshFail || 0} | 安全告警：${w.alerts || 0} | 活跃拉取周期：${w.subTicks || 0}`,
     ...(top3.length ? ['', '【当前最稳 Top 3 落地】', ...top3] : []),
     ...(ccSummary.length ? ['', '【各国节点健康均值】', ...ccSummary] : []),
-    '',
-    '附件包含完整配置、WARP 私钥、订阅 Token、置顶与黑名单，请妥善保管。',
+    '', '附件包含完整配置、WARP 私钥、订阅 Token、置顶与黑名单，请妥善保管。',
   ];
   const res = await sendMail(env, {
-    subject: `[${APP_NAME}] 健康周报与配置备份 (${dateStr})`,
-    text: textLines.join('\n'),
+    subject: `[${APP_NAME}] 健康周报与配置备份 (${dateStr})`, text: textLines.join('\n'),
     attachments: [{ content: bytesToB64(new TextEncoder().encode(JSON.stringify(backup, null, 2))), filename: `warpgate-backup-${dateStr}.json`, type: 'application/json', disposition: 'attachment' }],
   });
   const sentAt = new Date().toISOString();
-  await Promise.all([
-    env.KV.put(KV_KEYS.LAST_BACKUP_MAIL, JSON.stringify({ ts: Date.now(), time: sentAt })),
-    env.KV.put(KV_KEYS.WEEKLY, JSON.stringify({ since: sentAt, refreshOk: 0, refreshFail: 0, alerts: 0, subTicks: 0 })),
-  ]);
+  await Promise.all([env.KV.put(KV_KEYS.LAST_BACKUP_MAIL, JSON.stringify({ ts: Date.now(), time: sentAt })), env.KV.put(KV_KEYS.WEEKLY, JSON.stringify({ since: sentAt, refreshOk: 0, refreshFail: 0, alerts: 0, subTicks: 0 }))]);
   return { messageId: res?.messageId || '', sentAt };
 }
 
@@ -928,24 +972,13 @@ async function handleStatus(env, url, adminPath) {
   ]);
   const banSet = new Set(bans), pinSet = new Set(pins), baseSub = `${url.origin}/sub?token=${subToken}`;
   const rawNodes = (Array.isArray(pool?.nodes) ? pool.nodes : []).filter((n) => !isNodeInSet(n, banSet));
-  const mapRow = (n) => ({
-    cc: n.cc, server: n.server, port: n.port, proto: n.proto, speedMbps: n.speedMbps, pingMs: n.pingMs,
-    uptimeHours: n.uptimeHours || 0, seenCount: n.seenCount || 1,
-    tcpOk: typeof n.tcpOk === 'boolean' ? n.tcpOk : null, tcpRttMs: n.tcpRttMs || null,
-    rank: n.rank, pinned: isNodeInSet(n, pinSet),
-  });
+  const mapRow = (n) => ({ cc: n.cc, server: n.server, port: n.port, proto: n.proto, speedMbps: n.speedMbps, pingMs: n.pingMs, uptimeHours: n.uptimeHours || 0, seenCount: n.seenCount || 1, tcpOk: typeof n.tcpOk === 'boolean' ? n.tcpOk : null, tcpRttMs: n.tcpRttMs || null, rank: n.rank, pinned: isNodeInSet(n, pinSet) });
   const allNodes = rawNodes.map(mapRow).sort((a, b) => (b.pinned - a.pinned) || ((b.rank || 0) - (a.rank || 0)));
   return jsonResp({
     ok: true, app: APP_NAME, version: APP_VERSION, adminPath,
     wg: isValidWgCred(wg) ? { deviceId: String(wg.deviceId || '').slice(0, 8), ipv4: wg.ipv4, updatedAt: wg.updatedAt } : null,
     masque: isValidMasqueCred(masque) ? { deviceId: String(masque.deviceId || '').slice(0, 8), ipv4: masque.ipv4, updatedAt: masque.updatedAt } : null,
-    pool: pool ? {
-      source: pool.source || 'vpngate', count: rawNodes.length, totalParsed: pool.totalParsed || rawNodes.length,
-      tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, countries: pool.countries || [],
-      blobCount: Object.keys(pool.blobs || {}).length, updatedAt: pool.updatedAt || null,
-      preview: applyPinsFirst(rawNodes, pinSet, 8, settings.preferredCcs, settings.protoFilter).map(mapRow),
-      allNodes,
-    } : null,
+    pool: pool ? { source: pool.source || 'vpngate', count: rawNodes.length, totalParsed: pool.totalParsed || rawNodes.length, tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, countries: pool.countries || [], blobCount: Object.keys(pool.blobs || {}).length, updatedAt: pool.updatedAt || null, preview: applyPinsFirst(rawNodes, pinSet, 8, settings.preferredCcs, settings.protoFilter).map(mapRow), allNodes } : null,
     bans, pins, settings, audit: audit || null,
     email: { configured: isEmailConfigured(env), from: env.ALERT_FROM ? maskEmail(env.ALERT_FROM) : '', to: env.ALERT_TO ? maskEmail(env.ALERT_TO) : '', lastBackupAt: lastBackup?.time || null },
     subToken, urls: { default: baseSub, directWarp: `${baseSub}&chain=0`, minimal: `${baseSub}&rules=minimal` },
@@ -964,13 +997,13 @@ async function handleDiag(request, env, selfHost) {
   const [wg, mq, pool, pins, bans] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), getList(env, KV_KEYS.PIN_LIST), getList(env, KV_KEYS.BAN_LIST)]);
   checks.push({ name: 'WARP 载体凭证', ok: isValidWgCred(wg) || isValidMasqueCred(mq), detail: `WG=${isValidWgCred(wg) ? '就绪' : '缺'} · MASQUE=${isValidMasqueCred(mq) ? '就绪' : '缺'}` });
   const pLen = Array.isArray(pool?.nodes) ? pool.nodes.length : 0;
-  checks.push({ name: 'OpenGate 落地池', ok: pLen > 0, detail: pLen > 0 ? `${pLen} 节点 · 来源=${pool.source || 'worker'} · TCP ${pool.tcpAlive || 0}/${pool.tcpProbed || 0} · 置顶${pins.length}/拉黑${bans.length}` : '缓存为空' });
+  checks.push({ name: 'OpenGate 落地池', ok: pLen > 0, detail: pLen > 0 ? `${pLen} 节点 · 来源=${pool.source || 'worker'} · 存活 ${pool.tcpAlive || 0}/${pool.tcpProbed || 0} · 置顶${pins.length}/拉黑${bans.length}` : '缓存为空（启用自动降级 WARP-only）' });
   const sock = await loadSocketConnect();
-  checks.push({ name: 'TCP 拨测 (cloudflare:sockets)', ok: Boolean(sock), detail: sock ? '已启用' : '当前运行时不支持（自动降级）' });
+  checks.push({ name: 'OpenVPN 握手拨测 (sockets)', ok: Boolean(sock), detail: sock ? '已启用' : '当前运行时不支持（自动降级）' });
   const s = await getSettings(env, selfHost);
   checks.push({ name: '两跳与载体配额', ok: true, detail: `两跳=${s.chainMode ? 'ON' : 'OFF'} · WG=${s.wgCount} / MASQUE=${s.masqueCount}×2 / Gate=${s.gateCount} · 兼容=${s.compatMode}` });
   checks.push({ name: '邮件告警与健康周报', ok: isEmailConfigured(env), detail: isEmailConfigured(env) ? '已启用' : '未配置（可选）' });
-  return jsonResp({ ok: true, allOk: checks.slice(0, 4).every((c) => c.ok), edge: { colo: cf.colo || '-', country: cf.country || '-', asOrganization: cf.asOrganization || '-', httpProtocol: cf.httpProtocol || '-', tlsVersion: cf.tlsVersion || '-' }, checks, ts: new Date().toISOString() });
+  return jsonResp({ ok: true, allOk: checks.slice(0, 3).every((c) => c.ok), edge: { colo: cf.colo || '-', country: cf.country || '-', asOrganization: cf.asOrganization || '-', httpProtocol: cf.httpProtocol || '-', tlsVersion: cf.tlsVersion || '-' }, checks, ts: new Date().toISOString() });
 }
 
 async function handleImport(request, env, selfHost) {
@@ -996,7 +1029,7 @@ function sanitizeSettings(body, selfHost) {
   const pf = String(body?.protoFilter || 'all').toLowerCase(), am = String(body?.awgMode || 'balanced').toLowerCase();
   let wgCount = clampInt(body?.wgCount, 0, 24, 8);
   const masqueCount = clampInt(body?.masqueCount, 0, 16, 4);
-  if (wgCount === 0 && masqueCount === 0) wgCount = 8; // 不能同时为 0
+  if (wgCount === 0 && masqueCount === 0) wgCount = 8;
   return {
     wgCount, masqueCount, gateCount: clampInt(body?.gateCount, 2, 32, 16),
     awgMode: VALID_AWG_MODES.includes(am) ? am : 'balanced',
@@ -1026,7 +1059,7 @@ async function getOrCreateSubToken(env) { let t = await env.KV.get(KV_KEYS.SUB_T
 async function resetSubToken(env) { const t = bytesToHex(crypto.getRandomValues(new Uint8Array(24))); await env.KV.put(KV_KEYS.SUB_TOKEN, t); return t; }
 async function getSettings(env, selfHost) { return sanitizeSettings((await env.KV.get(KV_KEYS.SETTINGS, 'json')) || {}, selfHost); }
 
-/* ========================= 订阅编译与脱敏结构预览 ========================= */
+/* ========================= 订阅编译、降级兜底与脱敏结构预览 ========================= */
 
 function etagMatches(ifNoneMatch, etag) { if (!ifNoneMatch) return false; return ifNoneMatch.split(',').some((raw) => { const t = raw.trim().replace(/^W\//i, ''); return t === '*' || t === etag; }); }
 function yamlPem(keyName, pem) { const cl = sanitizePemText(pem); return cl ? [`    ${keyName}: |`, ...cl.split('\n').map((l) => `      ${l}`)] : []; }
@@ -1039,14 +1072,24 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
     getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
   ]);
   const wgReady = isValidWgCred(wg), mqReady = isValidMasqueCred(masque);
+  const wgVer = wgReady ? (wg.updatedAt || wg.deviceId || '1') : '0';
+  const mqVer = mqReady ? (masque.updatedAt || masque.deviceId || '1') : '0';
   const chainParam = url.searchParams.get('chain');
   const chainMode = (chainParam !== null ? chainParam !== '0' : settings.chainMode) && (wgReady || mqReady);
 
   if (!Array.isArray(pool?.nodes) || !pool.nodes.length) {
     const lastGood = await env.KV.get(KV_KEYS.LAST_GOOD, 'json');
-    if (Array.isArray(lastGood?.nodes) && lastGood.nodes.length) pool = lastGood;
-    else if (opts.allowFetch) pool = await refreshPool(env, { skipProbe: true });
-    else pool = { nodes: [], blobs: {}, updatedAt: null };
+    if (Array.isArray(lastGood?.nodes) && lastGood.nodes.length) {
+      pool = lastGood;
+    } else if (opts.allowFetch) {
+      try { pool = await refreshPool(env, { skipProbe: true }); }
+      catch (e) {
+        if (!wgReady && !mqReady) throw e;
+        pool = { nodes: [], blobs: {}, updatedAt: null }; // OpenGate 异常但 WARP 就绪，触发 WARP-only 降级
+      }
+    } else {
+      pool = { nodes: [], blobs: {}, updatedAt: null };
+    }
   }
 
   const forceRefresh = url.searchParams.get('refresh') === '1';
@@ -1082,25 +1125,16 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
       const mqSlots = pickStratifiedMasqueSlots(MASQUE_IPS, MASQUE_PORTS_PRIORITY, MASQUE_PORTS_SECONDARY, masqueCount, rng);
       for (const ep of mqSlots) {
         let host = ep.host;
-        if (net === 'h2') {
-          // H2 (TCP) 保留原有 /24 分布与端口保底，将尾段放开至 .1-.254 且同批去重
+        // H2 (TCP)：前 2 个保底官方 .1/.2 基准入口，其余放开 .1–.254 随机且同批去重
+        if (net === 'h2' && usedH2Hosts.size >= 2) {
           const parts = ep.host.split('.');
-          const cidr = MASQUE_H2_CIDRS.includes(parts.slice(0, 3).join('.'))
-            ? parts.slice(0, 3).join('.')
-            : MASQUE_H2_CIDRS[randInt(0, MASQUE_H2_CIDRS.length - 1, rng)];
+          const cidr = MASQUE_H2_CIDRS.includes(parts.slice(0, 3).join('.')) ? parts.slice(0, 3).join('.') : MASQUE_H2_CIDRS[randInt(0, MASQUE_H2_CIDRS.length - 1, rng)];
           let oct = randInt(1, 254, rng);
-          while (usedH2Hosts.has(`${cidr}.${oct}`) && usedH2Hosts.size < MASQUE_H2_CIDRS.length * 254) {
-            oct = (oct % 254) + 1;
-          }
+          while (usedH2Hosts.has(`${cidr}.${oct}`) && usedH2Hosts.size < MASQUE_H2_CIDRS.length * 254) oct = (oct % 254) + 1;
           host = `${cidr}.${oct}`;
-          usedH2Hosts.add(host);
         }
-        warpNodes.push({
-          proto: net,
-          name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${host.split('.').slice(-2).join('.')}-${ep.port}`,
-          server: host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub,
-          ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net,
-        });
+        if (net === 'h2') usedH2Hosts.add(host);
+        warpNodes.push({ proto: net, name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${host.split('.').slice(-2).join('.')}-${ep.port}`, server: host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub, ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net });
       }
     }
   }
@@ -1111,7 +1145,7 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   if (strictCc) { const ccSet = new Set(preferredCcs), narrowed = sourceNodes.filter((n) => ccSet.has(n.cc)); if (narrowed.length) sourceNodes = narrowed; }
   const gateNodes = applyPinsFirst(sourceNodes, pinSet, gateCount, preferredCcs, protoFilter);
 
-  return { pool, wgReady, mqReady, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes };
+  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes };
 }
 
 async function handleSubPreview(env, url) {
@@ -1119,7 +1153,7 @@ async function handleSubPreview(env, url) {
   const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode);
   return jsonResp({
     ok: true,
-    summary: { chainMode: plan.chainMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
+    summary: { degraded: plan.gateNodes.length === 0, chainMode: plan.chainMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
     warpNodes: plan.warpNodes.map((n) => ({ name: n.name, proto: n.proto, server: n.server, port: n.port })),
     gateNodes: plan.gateNodes.map((n) => ({ cc: n.cc, proto: n.proto, server: n.server, port: n.port, speedMbps: n.speedMbps, pingMs: n.pingMs, pinned: isNodeInSet(n, plan.pinSet) })),
   });
@@ -1134,13 +1168,17 @@ async function handleSub(request, env, url, ctx) {
   let plan;
   try { plan = await buildSubscriptionPlan(env, url, { allowFetch: true }); }
   catch (e) { return textResp('WarpGate pool unavailable: ' + e.message, 503); }
+
+  const degraded = plan.gateNodes.length === 0;
+  if (degraded && !plan.warpNodes.length) return textResp('No nodes available.', 503);
+
   if (plan.pool?.ts && Date.now() - plan.pool.ts > POOL_REFRESH_MS) {
     ctx.waitUntil((async () => { if (!(await env.KV.get(KV_KEYS.REFRESH_BACKOFF))) await refreshPool(env); })().catch((e) => console.error('[WarpGate swr]', e?.message || e)));
   }
 
   let etag = null;
   if (!plan.forceRefresh) {
-    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgReady ? '1' : '0', plan.mqReady ? '1' : '0', plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.countryGroups ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.bans.join(','), plan.pins.join(',')].join('|');
+    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgVer, plan.mqVer, plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.countryGroups ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.bans.join(','), plan.pins.join(',')].join('|');
     const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(etagInput));
     etag = `"wgate-${bytesToHex(new Uint8Array(hashBuf).slice(0, 12))}"`;
   }
@@ -1149,11 +1187,12 @@ async function handleSub(request, env, url, ctx) {
     'cache-control': plan.forceRefresh ? 'no-store' : 'private, no-cache, must-revalidate',
     'profile-title': APP_NAME, 'profile-update-interval': '3',
     'content-disposition': `attachment; filename="${APP_NAME}.yaml"`,
+    'x-warpgate-nodes': `warp=${plan.warpNodes.length},gate=${plan.gateNodes.length}`,
+    ...(degraded ? { 'x-warpgate-degraded': 'warp-only' } : {}),
     ...(etag ? { etag } : {}), ...SEC_HEADERS,
   };
   if (etag && etagMatches(request.headers.get('If-None-Match'), etag)) return new Response(null, { status: 304, headers: subHeaders });
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers: subHeaders });
-  if (!plan.gateNodes.length) return textResp('No OpenVPN nodes matched current filter.', 400);
 
   ctx.waitUntil(recordAuditThrottled(env, request, url));
   const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode);
@@ -1176,7 +1215,7 @@ async function recordAuditThrottled(env, request, url) {
 function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode) {
   const strictCompat = compatMode === 'strict', usedNames = new Set();
   const uniq = (raw) => { const base = String(raw || 'node').trim() || 'node'; if (!usedNames.has(base)) { usedNames.add(base); return base; } let i = 2; while (usedNames.has(`${base}-${i}`)) i++; const next = `${base}-${i}`; usedNames.add(next); return next; };
-  const proxyLines = [], warpNames = [], hasWarp = warpNodes.length > 0;
+  const proxyLines = [], warpNames = [], hasWarp = warpNodes.length > 0, hasGate = gateNodes.length > 0;
   for (const n of warpNodes) {
     n.name = uniq(n.name); warpNames.push(n.name);
     if (n.proto === 'awg') {
@@ -1204,20 +1243,25 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
   }
   const useCnRules = rulesMode !== 'minimal', useAdBlock = useCnRules && adBlock;
   const ccGroupNames = [], ccGroupYaml = [];
-  if (countryGroups) {
+  if (countryGroups && hasGate) {
     for (const cc of Object.keys(byCc)) {
       if (byCc[cc].length < 2) continue;
       const gName = `${ccFlag(cc)} ${cc} 自动`; ccGroupNames.push(gName);
       ccGroupYaml.push(`  - name: ${yq(gName)}`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...byCc[cc].map((x) => `      - ${yq(x)}`));
     }
   }
-  const groupNames = ['🚀 节点选择', '⚡ 全部落地自动', ...ccGroupNames, '🛟 落地故障转移', ...(hasWarp ? ['🛟 WARP载体', '🛟 仅用WARP高速直出'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
-  const groups = [
-    `  - name: "🚀 节点选择"`, `    type: select`, `    proxies:`, ...['⚡ 全部落地自动', ...ccGroupNames, ...(hasWarp ? ['🛟 仅用WARP高速直出'] : []), '🛟 落地故障转移', ...gateNames].map((x) => `      - ${yq(x)}`),
-    `  - name: "⚡ 全部落地自动"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
-    ...ccGroupYaml,
-    `  - name: "🛟 落地故障转移"`, `    type: fallback`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 120`, `    timeout: 10000`, `    max-failed-times: 2`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
-  ];
+  const mainGroupItems = hasGate
+    ? ['⚡ 全部落地自动', ...ccGroupNames, ...(hasWarp ? ['🛟 仅用WARP高速直出'] : []), '🛟 落地故障转移', ...gateNames]
+    : ['🛟 仅用WARP高速直出', '🛟 WARP载体', ...warpNames];
+  const groupNames = ['🚀 节点选择', ...(hasGate ? ['⚡ 全部落地自动', ...ccGroupNames, '🛟 落地故障转移'] : []), ...(hasWarp ? ['🛟 WARP载体', '🛟 仅用WARP高速直出'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
+  const groups = [`  - name: "🚀 节点选择"`, `    type: select`, `    proxies:`, ...mainGroupItems.map((x) => `      - ${yq(x)}`)];
+  if (hasGate) {
+    groups.push(
+      `  - name: "⚡ 全部落地自动"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
+      ...ccGroupYaml,
+      `  - name: "🛟 落地故障转移"`, `    type: fallback`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 120`, `    timeout: 10000`, `    max-failed-times: 2`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
+    );
+  }
   if (hasWarp) groups.push(`  - name: "🛟 WARP载体"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 4500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`), `  - name: "🛟 仅用WARP高速直出"`, `    type: select`, `    proxies:`, `      - "🛟 WARP载体"`, ...warpNames.map((x) => `      - ${yq(x)}`));
   if (useAdBlock) groups.push(`  - name: "🛡️ 广告拦截"`, `    type: select`, `    proxies:`, `      - REJECT`, `      - DIRECT`);
   const rawRules = buildRuleSet(rulesMode, useAdBlock), rules = rawRules.map((line) => `  - ${line}`);
@@ -1419,7 +1463,7 @@ buildWorldFromCore(); $('btnSound').textContent = store.sound ? '🔊 音效开'
 }
 
 /* ============================================================================
- *  隐藏后台管理面板（WarpGate v1.2.0 — 健康全表/置顶/订阅预览/参数说明）
+ *  隐藏后台管理面板（WarpGate v1.2.1）
  * ============================================================================ */
 
 function buildAdminHtml(adminPath) {
@@ -1508,7 +1552,7 @@ function buildAdminHtml(adminPath) {
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-mark sm"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></div>
-        <div><h1>WarpGate <span class="ver-tag">v${APP_VERSION}</span></h1><div class="sub-brand">健康全表置顶 · 订阅结构预览 · 健康周报 · 双内核 CI</div></div>
+        <div><h1>WarpGate <span class="ver-tag">v${APP_VERSION}</span></h1><div class="sub-brand">v0a5641 · OpenVPN 握手探测 · WARP-only 降级 · 工业级两跳</div></div>
       </div>
       <div class="row"><a class="btn-link sec" href="/">前台游戏</a><button class="danger" onclick="revokeAll()">全部踢下线</button><button class="sec" onclick="logout()">退出登录</button></div>
     </header>
@@ -1529,13 +1573,13 @@ function buildAdminHtml(adminPath) {
         <div class="card-title">2. 第 2 跳：OpenGate 落地健康看板 <span id="poolBadge" class="badge"><span class="dot"></span>未初始化</span></div>
         <div class="row"><button id="btnToggleTable" class="sec" onclick="toggleNodeTable()">展开全部节点</button><button id="btnRefresh" onclick="refreshPool()">立即抓取并拨测</button></div>
       </div>
-      <div id="poolMeta" class="stat-meta">点击右上角按钮抓取 VPN Gate 并执行 TCP 拨测过滤</div>
+      <div id="poolMeta" class="stat-meta">点击右上角按钮抓取 VPN Gate 并执行 OpenVPN 握手拨测</div>
       <div id="previewChips" class="chips"></div>
       <div id="pinBox" class="chips" style="margin-top:8px"></div>
       <div id="banBox" class="chips" style="margin-top:6px"></div>
       <div id="nodeTableWrap" class="tbl-wrap hide">
         <table>
-          <thead><tr><th>国家</th><th>地址:端口</th><th>协议</th><th>带宽</th><th>Ping</th><th>TCP RTT</th><th>时长</th><th>存活轮</th><th>综合分</th><th>操作</th></tr></thead>
+          <thead><tr><th>国家</th><th>地址:端口</th><th>协议</th><th>带宽</th><th>Ping</th><th>握手RTT</th><th>时长</th><th>存活轮</th><th>综合分</th><th>操作</th></tr></thead>
           <tbody id="nodeTableBody"></tbody>
         </table>
       </div>
@@ -1572,14 +1616,14 @@ function buildAdminHtml(adminPath) {
         <button id="btnSave" onclick="saveSettings()">保存配置</button>
       </div>
       <div class="opt-grid">
-        <div class="opt-box"><label class="field-label" for="preferredCcs">优先落地国家 <span class="param-tag">&amp;cc=</span></label><input id="preferredCcs" type="text" placeholder="JP,KR,US,SG,TW,DE,GB,CA" oninput="onParamChange()"><div class="field-hint">后台保存为<b>优先顺序</b>（不足会用其他国补齐）；URL 传 <code>&amp;cc=JP,KR</code> 时为<b>严格筛选</b>。</div></div>
-        <div class="opt-box"><label class="field-label" for="gateCount">OpenGate 落地数 (2-32) <span class="param-tag">&amp;max=</span></label><input id="gateCount" type="number" min="2" max="32" oninput="onParamChange()"><div class="field-hint">手机/弱设备建议 <b>8-12</b>，桌面主力推荐 <b>16-24</b>，置顶节点优先占席。</div></div>
-        <div class="opt-box"><label class="field-label" for="compatMode">内核兼容模式 <span class="param-tag">&amp;compat=</span></label><select id="compatMode" onchange="onParamChange()"><option value="standard">standard · 标准优化（推荐 mihomo）</option><option value="strict">strict · 严格兼容（适用 concord / 旧内核）</option></select><div class="field-hint"><b>strict</b> 去掉 <code>ip-stack</code> / <code>bbr-profile</code> / <code>arc</code> / <code>skip-dst-address</code> 等扩展键。</div></div>
-        <div class="opt-box"><label class="field-label" for="awgMode">WARP 混淆档位 <span class="param-tag">&amp;awg=</span></label><select id="awgMode" onchange="onParamChange()"><option value="balanced">balanced · AmneziaWG 均衡</option><option value="strong">strong · AmneziaWG 增强</option><option value="off">off · 纯 WireGuard（无混淆）</option></select><div class="field-hint">三档<b>加密安全性相同</b>；老路由器丢包切 <b>off</b>，UDP 强干扰切 <b>strong</b>。</div></div>
+        <div class="opt-box"><label class="field-label" for="preferredCcs">优先落地国家 <span class="param-tag">&amp;cc=</span></label><input id="preferredCcs" type="text" placeholder="JP,KR,US,SG,TW,DE,GB,CA" oninput="onParamChange()"><div class="field-hint">后台保存为<b>优先顺序</b>；URL 传 <code>&amp;cc=JP,KR</code> 时为<b>严格筛选</b>。</div></div>
+        <div class="opt-box"><label class="field-label" for="gateCount">OpenGate 落地数 (2-32) <span class="param-tag">&amp;max=</span></label><input id="gateCount" type="number" min="2" max="32" oninput="onParamChange()"><div class="field-hint">手机推荐 <b>8-12</b>，桌面主力推荐 <b>16-24</b>，置顶节点优先占席。</div></div>
+        <div class="opt-box"><label class="field-label" for="compatMode">内核兼容模式 <span class="param-tag">&amp;compat=</span></label><select id="compatMode" onchange="onParamChange()"><option value="standard">standard · 标准优化（推荐 mihomo）</option><option value="strict">strict · 严格兼容（适用 concord / 旧内核）</option></select><div class="field-hint"><b>strict</b> 去掉 <code>ip-stack</code> / <code>bbr-profile</code> / <code>arc</code> / <code>skip-dst-address</code>。</div></div>
+        <div class="opt-box"><label class="field-label" for="awgMode">WARP 混淆档位 <span class="param-tag">&amp;awg=</span></label><select id="awgMode" onchange="onParamChange()"><option value="balanced">balanced · AmneziaWG 均衡</option><option value="strong">strong · AmneziaWG 增强</option><option value="off">off · 纯 WireGuard（无混淆）</option></select><div class="field-hint">三档<b>加密安全性相同</b>；老路由器丢包切 <b>off</b>，强干扰切 <b>strong</b>。</div></div>
         <div class="opt-box"><label class="field-label" for="protoFilter">OpenVPN 协议筛选 <span class="param-tag">&amp;proto=</span></label><select id="protoFilter" onchange="onParamChange()"><option value="all">all · 全部（TCP +6 加权优先）</option><option value="tcp">tcp · 仅 TCP（两跳最稳无分片）</option><option value="udp">udp · 仅 UDP（节点较少）</option></select><div class="field-hint">两跳内跑 TCP 可避免双层 UDP MTU 1280 分片丢包。</div></div>
         <div class="opt-box"><label class="field-label" for="rulesMode">默认分流规则 <span class="param-tag">&amp;rules=</span></label><select id="rulesMode" onchange="onParamChange()"><option value="cn">cn · 完整分流（国内直连 + 零泄漏）</option><option value="minimal">minimal · 极简规则（免 Geo 库）</option></select><div class="field-hint">GUI 客户端选 <b>cn</b>；纯离线无 Geo 库内核选 <b>minimal</b>。</div></div>
-        <div class="opt-box"><label class="field-label" for="wgCount">WARP AWG 数量 (0-24) <span class="param-tag">&amp;wgc=</span></label><input id="wgCount" type="number" min="0" max="24" oninput="onParamChange()"><div class="field-hint">支持填 <b>0</b> 彻底关闭 AWG（切纯 MASQUE），但不可与 MASQUE 同时为 0。</div></div>
-        <div class="opt-box"><label class="field-label" for="masqueCount">MASQUE H2/QUIC 各 (0-16) <span class="param-tag">&amp;mqc=</span></label><input id="masqueCount" type="number" min="0" max="16" oninput="onParamChange()"><div class="field-hint">填 4 即 4×QUIC + 4×H2 = 8 个载体；填 <b>0</b> 可彻底停用 MASQUE（切纯 AWG）。</div></div>
+        <div class="opt-box"><label class="field-label" for="wgCount">WARP AWG 数量 (0-24) <span class="param-tag">&amp;wgc=</span></label><input id="wgCount" type="number" min="0" max="24" oninput="onParamChange()"><div class="field-hint">填 <b>0</b> 可停用 AWG（切纯 MASQUE），不可与 MASQUE 同时为 0。</div></div>
+        <div class="opt-box"><label class="field-label" for="masqueCount">MASQUE H2/QUIC 各 (0-16) <span class="param-tag">&amp;mqc=</span></label><input id="masqueCount" type="number" min="0" max="16" oninput="onParamChange()"><div class="field-hint">H2 前 2 槽保底 .1 基准，其余 .2-.254 随机；填 <b>0</b> 可停用 MASQUE。</div></div>
         <div class="opt-box full"><label class="field-label" for="probeUrl">默认测速地址 <span class="param-tag">&amp;probe=</span></label><input id="probeUrl" type="url" placeholder="http://www.gstatic.com/generate_204" oninput="onParamChange()"><div class="field-hint">切勿填本 Worker 域名或内网 IP（后端自动拦截防回环）。</div></div>
         <div class="opt-box full"><div class="check-list">
           <label class="check-row-item"><input id="chainMode" type="checkbox" onchange="onParamChange()"><span><b>启用两跳（WARP → OpenGate）</b> <span class="param-tag">&amp;chain=1|0</span><span class="check-desc">国内宽带强烈推荐勾选；取消则直连 OpenVPN。</span></span></label>
@@ -1593,7 +1637,7 @@ function buildAdminHtml(adminPath) {
 
     <section class="card">
       <div class="card-head"><div class="card-title">5. 联合深度体检 <span id="diagBadge" class="badge"><span class="dot"></span>未检测</span></div><button id="btnDiag" class="sec" onclick="runDiag()">一键深度体检</button></div>
-      <div id="diagOut" class="stat-meta">点击检测 Web Crypto、KV、WARP 凭证、OpenGate 缓存与 TCP 拨测能力</div>
+      <div id="diagOut" class="stat-meta">点击检测 Web Crypto、KV、WARP 凭证、OpenGate 缓存与握手拨测能力</div>
     </section>
 
     <section class="card">
@@ -1628,20 +1672,8 @@ function setBadge(el, kind, txt){ el.className='badge '+(kind===true?'ok':(kind=
 async function api(p, o){ var opts=o||{}; opts.headers=Object.assign({'content-type':'application/json'},opts.headers||{}); var r=await fetch(p,opts); var d=await r.json().catch(function(){return{};}); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); return d; }
 function setDirty(dirty){ setBadge($('dirtyBadge'), dirty ? 'warn' : 'ok', dirty ? '有未保存修改' : '已保存'); }
 function currentQueryParams(){
-  var wgc = Math.max(0, Math.min(24, parseInt($('wgCount').value, 10) || 0));
-  var mqc = Math.max(0, Math.min(16, parseInt($('masqueCount').value, 10) || 0));
-  var parts = [
-    'chain=' + ($('chainMode').checked ? '1' : '0'),
-    'compat=' + encodeURIComponent($('compatMode').value),
-    'awg=' + encodeURIComponent($('awgMode').value),
-    'proto=' + encodeURIComponent($('protoFilter').value),
-    'rules=' + encodeURIComponent($('rulesMode').value),
-    'max=' + encodeURIComponent(String(Math.max(2, Math.min(32, parseInt($('gateCount').value, 10) || 16)))),
-    'wgc=' + wgc, 'mqc=' + mqc,
-    'country=' + ($('countryGroups').checked ? '1' : '0'),
-    'ads=' + ($('adBlock').checked ? '1' : '0'),
-    'ipv6=' + ($('enableIpv6').checked ? '1' : '0')
-  ];
+  var wgc = Math.max(0, Math.min(24, parseInt($('wgCount').value, 10) || 0)), mqc = Math.max(0, Math.min(16, parseInt($('masqueCount').value, 10) || 0));
+  var parts = ['chain='+($('chainMode').checked?'1':'0'), 'compat='+encodeURIComponent($('compatMode').value), 'awg='+encodeURIComponent($('awgMode').value), 'proto='+encodeURIComponent($('protoFilter').value), 'rules='+encodeURIComponent($('rulesMode').value), 'max='+encodeURIComponent(String(Math.max(2,Math.min(32,parseInt($('gateCount').value,10)||16)))), 'wgc='+wgc, 'mqc='+mqc, 'country='+($('countryGroups').checked?'1':'0'), 'ads='+($('adBlock').checked?'1':'0'), 'ipv6='+($('enableIpv6').checked?'1':'0')];
   var cc = $('preferredCcs').value.trim().toUpperCase().replace(/\s+/g, ''); if (cc) parts.push('cc=' + encodeURIComponent(cc));
   var pr = $('probeUrl').value.trim(); if (pr) parts.push('probe=' + encodeURIComponent(pr));
   return parts.join('&');
@@ -1669,24 +1701,18 @@ function onParamChange(){
   if (w === 0 && m === 0) toast('提示：WG 与 MASQUE 不能同时为 0，保存时将自动恢复 WG=8', 'err');
   setDirty(true); rebuildLinks();
 }
-function toggleNodeTable(){
-  var w = $('nodeTableWrap'), hidden = w.classList.contains('hide');
-  w.classList.toggle('hide', !hidden);
-  $('btnToggleTable').textContent = hidden ? '收起节点表' : ('展开全部 ' + ALL_NODES.length + ' 节点');
-}
+function toggleNodeTable(){ var w=$('nodeTableWrap'),hidden=w.classList.contains('hide'); w.classList.toggle('hide',!hidden); $('btnToggleTable').textContent=hidden?'收起节点表':('展开全部 '+ALL_NODES.length+' 节点'); }
 function renderNodeTable(nodes){
   var tb = $('nodeTableBody'); tb.textContent = '';
   nodes.forEach(function(n){
     var tr = document.createElement('tr'); if (n.pinned) tr.className = 'pinned-row';
     var ep = n.server + ':' + n.port;
-    var cells = [n.cc, ep, n.proto.toUpperCase(), n.speedMbps + 'M', n.pingMs + 'ms', n.tcpOk === true ? (n.tcpRttMs + 'ms') : (n.tcpOk === false ? 'FAIL' : '-'), n.uptimeHours + 'h', n.seenCount + '轮', String(n.rank)];
-    cells.forEach(function(val){ var td = document.createElement('td'); td.textContent = val; tr.appendChild(td); });
+    [n.cc, ep, n.proto.toUpperCase(), n.speedMbps+'M', n.pingMs+'ms', n.tcpOk===true?(n.tcpRttMs+'ms'):(n.tcpOk===false?'FAIL':'-'), n.uptimeHours+'h', n.seenCount+'轮', String(n.rank)].forEach(function(val){ var td=document.createElement('td'); td.textContent=val; tr.appendChild(td); });
     var act = document.createElement('td');
-    var pBtn = document.createElement('a'); pBtn.href = '#'; pBtn.className = 'act-link'; pBtn.style.color = n.pinned ? '#fcd34d' : '#7dd3fc';
-    pBtn.textContent = n.pinned ? '取消置顶' : '📌 置顶';
-    pBtn.onclick = function(ev){ ev.preventDefault(); n.pinned ? unpinNode(ep) : pinNode(ep); };
-    var bBtn = document.createElement('a'); bBtn.href = '#'; bBtn.className = 'act-link'; bBtn.style.color = '#fca5a5'; bBtn.textContent = '拉黑';
-    bBtn.onclick = function(ev){ ev.preventDefault(); banNode(ep); };
+    var pBtn = document.createElement('a'); pBtn.href='#'; pBtn.className='act-link'; pBtn.style.color=n.pinned?'#fcd34d':'#7dd3fc'; pBtn.textContent=n.pinned?'取消置顶':'📌 置顶';
+    pBtn.onclick=function(ev){ev.preventDefault(); n.pinned?unpinNode(ep):pinNode(ep);};
+    var bBtn = document.createElement('a'); bBtn.href='#'; bBtn.className='act-link'; bBtn.style.color='#fca5a5'; bBtn.textContent='拉黑';
+    bBtn.onclick=function(ev){ev.preventDefault(); banNode(ep);};
     act.appendChild(pBtn); act.appendChild(bBtn); tr.appendChild(act); tb.appendChild(tr);
   });
 }
@@ -1703,32 +1729,31 @@ async function loadStatus(){
     $('btnToggleTable').textContent = $('nodeTableWrap').classList.contains('hide') ? ('展开全部 ' + ALL_NODES.length + ' 节点') : '收起节点表';
     if (d.pool && d.pool.count > 0) {
       setBadge($('poolBadge'), true, d.pool.count + ' 个节点');
-      var tcpTxt = d.pool.tcpProbed ? (' | TCP 拨测 ' + d.pool.tcpAlive + '/' + d.pool.tcpProbed) : '';
+      var tcpTxt = d.pool.tcpProbed ? (' | 握手存活 ' + d.pool.tcpAlive + '/' + d.pool.tcpProbed) : '';
       $('poolMeta').textContent = '来源: ' + d.pool.source + ' | 解析: ' + d.pool.totalParsed + ' | 缓存: ' + d.pool.count + tcpTxt + ' | 国家: ' + (d.pool.countries || []).join(', ') + '\\n去重证书: ' + d.pool.blobCount + ' 条 | 更新: ' + fmtTime(d.pool.updatedAt);
       var pc = $('previewChips'); pc.textContent = '';
       (d.pool.preview || []).forEach(function(n){
-        var c = document.createElement('span'); c.className = 'chip';
-        if (n.pinned) c.style.borderColor = 'rgba(245,158,11,0.5)';
-        c.appendChild(document.createTextNode((n.pinned ? '📌 ' : '') + n.cc + ' ' + n.proto.toUpperCase() + ' ' + n.speedMbps + 'M/' + n.pingMs + 'ms' + (n.tcpOk === true ? ' · TCP ' + n.tcpRttMs + 'ms' : '') + ' (' + n.rank + ') '));
-        var x = document.createElement('a'); x.href = '#'; x.textContent = '×'; x.style.cssText = 'color:#fca5a5;margin-left:4px;text-decoration:none;font-weight:700';
-        x.onclick = function(ev){ ev.preventDefault(); banNode(n.server + ':' + n.port); };
+        var c = document.createElement('span'); c.className = 'chip'; if (n.pinned) c.style.borderColor = 'rgba(245,158,11,0.5)';
+        c.appendChild(document.createTextNode((n.pinned?'📌 ':'')+n.cc+' '+n.proto.toUpperCase()+' '+n.speedMbps+'M/'+n.pingMs+'ms'+(n.tcpOk===true?' · RTT '+n.tcpRttMs+'ms':'')+' ('+n.rank+') '));
+        var x = document.createElement('a'); x.href='#'; x.textContent='×'; x.style.cssText='color:#fca5a5;margin-left:4px;text-decoration:none;font-weight:700';
+        x.onclick=function(ev){ev.preventDefault();banNode(n.server+':'+n.port);};
         c.appendChild(x); pc.appendChild(c);
       });
       renderNodeTable(ALL_NODES);
     } else { setBadge($('poolBadge'), false, '未初始化'); $('poolMeta').textContent = '请点击右上角“立即抓取并拨测”'; }
     var pb = $('pinBox'); pb.textContent = '';
     (d.pins || []).forEach(function(entry){
-      var c = document.createElement('span'); c.className = 'chip'; c.style.borderColor = 'rgba(245,158,11,0.45)';
-      c.appendChild(document.createTextNode('📌 置顶: ' + entry + ' '));
-      var u = document.createElement('a'); u.href = '#'; u.textContent = '取消'; u.style.cssText = 'color:#fcd34d;margin-left:4px;text-decoration:none';
-      u.onclick = function(ev){ ev.preventDefault(); unpinNode(entry); }; c.appendChild(u); pb.appendChild(c);
+      var c=document.createElement('span'); c.className='chip'; c.style.borderColor='rgba(245,158,11,0.45)';
+      c.appendChild(document.createTextNode('📌 置顶: '+entry+' '));
+      var u=document.createElement('a'); u.href='#'; u.textContent='取消'; u.style.cssText='color:#fcd34d;margin-left:4px;text-decoration:none';
+      u.onclick=function(ev){ev.preventDefault();unpinNode(entry);}; c.appendChild(u); pb.appendChild(c);
     });
     var bb = $('banBox'); bb.textContent = '';
     (d.bans || []).forEach(function(entry){
-      var c = document.createElement('span'); c.className = 'chip'; c.style.borderColor = 'rgba(239,68,68,0.4)';
-      c.appendChild(document.createTextNode('已拉黑: ' + entry + ' '));
-      var u = document.createElement('a'); u.href = '#'; u.textContent = '恢复'; u.style.cssText = 'color:#86efac;margin-left:4px;text-decoration:none';
-      u.onclick = function(ev){ ev.preventDefault(); unbanNode(entry); }; c.appendChild(u); bb.appendChild(c);
+      var c=document.createElement('span'); c.className='chip'; c.style.borderColor='rgba(239,68,68,0.4)';
+      c.appendChild(document.createTextNode('已拉黑: '+entry+' '));
+      var u=document.createElement('a'); u.href='#'; u.textContent='恢复'; u.style.cssText='color:#86efac;margin-left:4px;text-decoration:none';
+      u.onclick=function(ev){ev.preventDefault();unbanNode(entry);}; c.appendChild(u); bb.appendChild(c);
     });
     $('auditBar').textContent = d.audit ? ('最近拉取：' + fmtTime(d.audit.time) + ' | ' + d.audit.ip + ' | ' + d.audit.ua) : '最近拉取：暂无记录';
     BASE_SUB = d.urls.default; $('subUrl').value = BASE_SUB;
@@ -1758,17 +1783,15 @@ async function loadStatus(){
 async function previewSub(){
   var b = $('btnPreviewSub'); setBusy(b, true, '预览中...');
   try {
-    var d = await api('/api/sub/preview?' + currentQueryParams());
-    var kb = (d.summary.yamlBytes / 1024).toFixed(1);
+    var d = await api('/api/sub/preview?' + currentQueryParams()), kb = (d.summary.yamlBytes / 1024).toFixed(1);
     var lines = [
-      '配置体积: ' + kb + ' KB | 规则数: ' + d.summary.ruleCount + ' | 两跳: ' + (d.summary.chainMode ? 'ON' : 'OFF') + ' | 兼容: ' + d.summary.compatMode + ' | 去广告: ' + (d.summary.adBlock ? 'ON' : 'OFF'),
+      '配置体积: ' + kb + ' KB | 规则数: ' + d.summary.ruleCount + (d.summary.degraded ? ' | ⚠️ WARP-only 降级模式' : (' | 两跳: ' + (d.summary.chainMode ? 'ON' : 'OFF'))) + ' | 兼容: ' + d.summary.compatMode,
       '策略组 (' + d.summary.groups.length + '): ' + d.summary.groups.join(' · '),
       'WARP 载体 (' + d.warpNodes.length + '): ' + (d.warpNodes.map(function(n){ return n.name; }).join(', ') || '无'),
-      'OpenGate 落地 (' + d.gateNodes.length + '): ' + (d.gateNodes.map(function(n){ return (n.pinned ? '📌' : '') + n.cc + ':' + n.proto.toUpperCase() + '(' + n.speedMbps + 'M)'; }).join(', ') || '无'),
+      'OpenGate 落地 (' + d.gateNodes.length + '): ' + (d.gateNodes.map(function(n){ return (n.pinned ? '📌' : '') + n.cc + ':' + n.proto.toUpperCase() + '(' + n.speedMbps + 'M)'; }).join(', ') || '无（自动降级 WARP 直出）'),
       '（已脱敏，不含任何私钥 / Token / 证书正文）'
     ];
-    $('previewSubOut').textContent = lines.join('\\n');
-    $('previewSubBox').classList.remove('hide');
+    $('previewSubOut').textContent = lines.join('\\n'); $('previewSubBox').classList.remove('hide');
   } catch(e) { toast('预览失败：' + e.message, 'err'); } finally { setBusy(b, false); }
 }
 async function login(){ var b=$('loginBtn'); setBusy(b,true,'验证中...'); try{ await api('/api/login',{method:'POST',body:JSON.stringify({password:$('pwd').value})}); $('pwd').value=''; toast('登录成功','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); }finally{ setBusy(b,false); } }
