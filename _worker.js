@@ -21,7 +21,7 @@
  */
 
 const APP_NAME = 'WarpGate';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.2';
 const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
@@ -251,8 +251,9 @@ function scoreNode(n) {
     const survivalPts = Math.min(15, seen * 3);
     const tcpRtt = Number(n.tcpRttMs);
     const tcpPts = n.tcpOk === true ? Math.max(0, 12 - (Number.isFinite(tcpRtt) ? tcpRtt * 0.02 : 0)) : 0;
+    const protoPts = n.proto === 'tcp' ? 6 : 0;
     const loadPenalty = Math.min(10, sess * 0.04);
-    return Math.max(0, Math.round((base + spdPts + pingPts + uptimePts + survivalPts + tcpPts - loadPenalty) * 10) / 10);
+    return Math.max(0, Math.round((base + spdPts + pingPts + uptimePts + survivalPts + tcpPts + protoPts - loadPenalty) * 10) / 10);
 }
 
 function selectBalancedNodes(nodes, preferredCcs, maxNodes, protoFilter) {
@@ -967,12 +968,15 @@ async function fetchAndParseVpnGate(env, prevPool, banSet) {
         if (!cfg) continue;
 
         const server = (cfg.server.toLowerCase().endsWith('.opengw.net') && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) ? ip : cfg.server;
+        const priv = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8'];
+        if (priv.some((c) => matchIpv4Cidr(server, c)) || server.toLowerCase() === 'localhost') continue;
+        const cleanCc = /^[A-Z]{2}$/.test(cc) ? cc : 'XX';
         const epKey = `${server}:${cfg.port}:${cfg.proto}`;
         if (seenEndpoints.has(epKey)) continue;
         seenEndpoints.add(epKey);
 
         const node = {
-            hostName, server, port: cfg.port, proto: cfg.proto, cc, score,
+            hostName, server, port: cfg.port, proto: cfg.proto, cc: cleanCc, score,
             pingMs: Number.isFinite(pingMs) && pingMs > 0 ? pingMs : 250,
             speedMbps: Math.round((speedBps / 1000000) * 10) / 10,
             sessions, uptimeHours: Math.round((uptimeMs / 3600000) * 10) / 10,
@@ -1268,6 +1272,7 @@ function sanitizeSettings(body, selfHost) {
         chainMode: body?.chainMode !== false && body?.chainMode !== '0',
         countryGroups: body?.countryGroups !== false && body?.countryGroups !== '0',
         rulesMode: body?.rulesMode === 'minimal' ? 'minimal' : 'cn',
+        compatMode: body?.compatMode === 'strict' ? 'strict' : 'standard',
         adBlock: body?.adBlock !== false && body?.adBlock !== '0',
         enableIpv6: body?.enableIpv6 !== false && body?.enableIpv6 !== '0',
         probeUrl: sanitizeProbeUrl(String(body?.probeUrl || '').trim(), selfHost || ''),
@@ -1296,8 +1301,13 @@ function etagMatches(ifNoneMatch, etag) {
     return ifNoneMatch.split(',').some((raw) => { const t = raw.trim().replace(/^W\//i, ''); return t === '*' || t === etag; });
 }
 function yamlPem(keyName, pem) {
-    const lines = String(pem || '').replace(/\r\n/g, '\n').trim().split('\n').map((l) => l.trim()).filter(Boolean);
-    return lines.length ? [`    ${keyName}: |`, ...lines.map((l) => `      ${l}`)] : [];
+    const lines = String(pem || '')
+        .replace(/[\r\u2028\u2029]+/g, '\n')
+        .trim()
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && /^[A-Za-z0-9+/= \-:._#]+$/.test(l));
+    lines.length ? [`    ${keyName}: |`, ...lines.map((l) => `      ${l}`)] : [];
 }
 function ccFlag(cc) { return /^[A-Z]{2}$/.test(cc) ? String.fromCodePoint(cc.charCodeAt(0) + 127397, cc.charCodeAt(1) + 127397) : '🌐'; }
 
@@ -1342,6 +1352,8 @@ async function handleSub(request, env, url, ctx) {
     const awgMode = VALID_AWG_MODES.includes(awgParam) ? awgParam : settings.awgMode;
     const rulesParam = url.searchParams.get('rules');
     const rulesMode = rulesParam ? (rulesParam.toLowerCase() === 'minimal' ? 'minimal' : 'cn') : settings.rulesMode;
+    const compatParam = (url.searchParams.get('compat') || '').toLowerCase();
+    const compatMode = (compatParam === 'strict' || compatParam === 'standard') ? compatParam : settings.compatMode;
     const adsParam = url.searchParams.get('ads');
     const adBlock = adsParam !== null ? adsParam !== '0' : settings.adBlock;
     const ipv6Param = url.searchParams.get('ipv6');
@@ -1360,7 +1372,7 @@ async function handleSub(request, env, url, ctx) {
             APP_VERSION, effectiveSeed, wgReady ? wg.updatedAt || wg.deviceId : '', mqReady ? masque.updatedAt || masque.deviceId : '',
             pool.updatedAt || pool.ts, chainMode ? '1' : '0', preferredCcs.join(','), strictCc ? '1' : '0',
             gateCount, protoFilter, awgMode, rulesMode, adBlock ? '1' : '0', enableIpv6 ? '1' : '0',
-            countryGroups ? '1' : '0', probeUrl, settings.wgCount, settings.masqueCount, bans.join(','),
+            compatMode, countryGroups ? '1' : '0', probeUrl, settings.wgCount, settings.masqueCount, bans.join(','),
         ].join('|');
         const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(etagInput));
         etag = `"wgate-${bytesToHex(new Uint8Array(hashBuf).slice(0, 12))}"`;
@@ -1415,7 +1427,7 @@ async function handleSub(request, env, url, ctx) {
     if (!gateNodes.length) return textResp('No OpenVPN nodes matched current filter.', 400);
 
     ctx.waitUntil(recordAuditThrottled(env, request, url));
-    return new Response(renderMihomoYaml(warpNodes, gateNodes, pool.blobs || {}, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode), { headers: subHeaders });
+    return new Response(renderMihomoYaml(warpNodes, gateNodes, pool.blobs || {}, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode), { headers: subHeaders });
 }
 
 async function recordAuditThrottled(env, request, url) {
@@ -1428,7 +1440,8 @@ async function recordAuditThrottled(env, request, url) {
     } catch (e) { console.error('[WarpGate audit]', e?.message || e); }
 }
 
-function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode) {
+function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode) {
+    const strictCompat = compatMode === 'strict';
     const usedNames = new Set();
     const uniq = (raw) => {
         const base = String(raw || 'node').trim() || 'node';
@@ -1451,7 +1464,7 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
                 `    ip: ${yq(n.ipv4)}`, `    ipv6: ${yq(n.ipv6)}`, `    public-key: ${yq(n.peerPublicKey)}`,
                 `    private-key: ${yq(n.privateKey)}`, `    reserved: [${n.reserved.join(', ')}]`,
                 `    allowed-ips: ['0.0.0.0/0', '::/0']`, `    udp: true`, `    mtu: 1280`, `    persistent-keepalive: 25`,
-                `    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`,
+                ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []),
                 `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`,
             );
             if (n.awgOpt) {
@@ -1466,8 +1479,10 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
                 `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`,
                 `    ip: ${yq(`${n.ipv4}/32`)}`, `    ipv6: ${yq(`${n.ipv6}/128`)}`, `    mtu: 1280`, `    udp: true`,
                 `    sni: ${yq(n.sni)}`, `    network: ${n.network === 'h3' ? 'quic' : n.network}`, `    handshake-timeout: 10`,
-                `    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`,
-                ...(n.network === 'h3' ? [`    congestion-controller: bbr`, `    bbr-profile: standard`] : []),
+                ...(!strictCompat ? [
+                    `    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`,
+                    ...(n.network === 'h3' ? [`    congestion-controller: bbr`, `    bbr-profile: standard`] : []),
+                ] : []),
                 `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`,
             );
         }
@@ -1498,9 +1513,9 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
         if (n.auth) proxyLines.push(`    auth: ${yq(n.auth)}`);
         if (n.compLzo) proxyLines.push(`    comp-lzo: ${yq(n.compLzo)}`);
         proxyLines.push(
-            `    handshake-timeout: 10`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`,
+            `    handshake-timeout: 12`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`,
             ...(chainMode && hasWarp ? [`    dialer-proxy: "🛟 WARP载体"`] : []),
-            `    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`,
+            ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []),
             `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`,
         );
     }
@@ -1535,7 +1550,7 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
     if (hasWarp) {
         groups.push(
             `  - name: "🛟 WARP载体"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`,
-            `    interval: 240`, `    timeout: 3500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`,
+            `    interval: 240`, `    timeout: 4500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`,
             `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`),
             `  - name: "🛟 仅用WARP高速直出"`, `    type: select`, `    proxies:`,
             `      - "🛟 WARP载体"`, ...warpNames.map((x) => `      - ${yq(x)}`),
@@ -1554,8 +1569,8 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
         `  sniff:`, `    HTTP:`, `      ports: [80, 8080-8880]`, `      override-destination: true`,
         `    TLS:`, `      ports: [443, 8443]`, `    QUIC:`, `      ports: [443, 8443]`,
         `  skip-domain:`, `    - "Mijia Cloud"`, `    - "+.push.apple.com"`,
-        `  skip-dst-address:`, `    - 127.0.0.0/8`, `    - 10.0.0.0/8`, `    - 172.16.0.0/12`, `    - 192.168.0.0/16`, `    - 100.64.0.0/10`, `    - fc00::/7`, `    - fe80::/10`,
-        `dns:`, `  enable: true`, `  ipv6: ${enableIpv6}`, `  cache-algorithm: arc`, `  enhanced-mode: fake-ip`,
+        ...(!strictCompat ? [`  skip-dst-address:`, `    - 127.0.0.0/8`, `    - 10.0.0.0/8`, `    - 172.16.0.0/12`, `    - 192.168.0.0/16`, `    - 100.64.0.0/10`, `    - fc00::/7`, `    - fe80::/10`] : []),
+        `dns:`, `  enable: true`, `  ipv6: ${enableIpv6}`, ...(!strictCompat ? [`  cache-algorithm: arc`] : []), `  enhanced-mode: fake-ip`,
         `  fake-ip-range: 198.18.0.1/16`,
         `  fake-ip-filter:`, `    - "*.lan"`, `    - "+.local"`, `    - "localhost.ptlogin2.qq.com"`,
         `    - "+.home.arpa"`, `    - "+.push.apple.com"`, `    - "+.stun.*.*"`,
@@ -1589,21 +1604,39 @@ function textResp(body, status = 200) { return new Response(body, { status, head
 function jsonResp(obj, status = 200, extraHeaders = {}) { return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...SEC_HEADERS, ...extraHeaders } }); }
 
 /* ============================================================================
- *  前台公开页面：WarpGate · 星际跃迁门（16 函数共享 · 两跳跃迁玩法）
+ *  前台公开页面：WarpGate · 光纤跃迁（单模式极简街机 · 16 函数 100% 全融合）
  * ============================================================================ */
 
 function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
     const sharedEngineSrc = [
-        fnv1a32.toString(), mulberry32.toString(), randInt.toString(), shuffle.toString(), bytesToHex.toString(),
-        pickStratifiedWgSlots.toString(), pickStratifiedMasqueSlots.toString(), computeAwgParams.toString(),
-        scoreNode.toString(), selectBalancedNodes.toString(), parseCsvLine.toString(), extractTagBlock.toString(),
-        parseOvpn.toString(), internBlob.toString(),
+        fnv1a32.toString(),
+        mulberry32.toString(),
+        randInt.toString(),
+        shuffle.toString(),
+        bytesToHex.toString(),
+        pickStratifiedWgSlots.toString(),
+        pickStratifiedMasqueSlots.toString(),
+        computeAwgParams.toString(),
+        scoreNode.toString(),
+        selectBalancedNodes.toString(),
+        parseCsvLine.toString(),
+        extractTagBlock.toString(),
+        parseOvpn.toString(),
+        internBlob.toString(),
+        matchIpv4Cidr.toString(),
+        buildRuleSet.toString(),
     ].join('\n');
 
     const publicCfgJson = JSON.stringify({
-        seed: publicSeed, version: APP_VERSION, stats: publicStats || null,
-        wgCidrs: WG_CIDRS, wgPrio: WG_PORTS_PRIORITY, wgSec: WG_PORTS_SECONDARY,
-        mqIps: MASQUE_IPS, mqPrio: MASQUE_PORTS_PRIORITY, mqSec: MASQUE_PORTS_SECONDARY,
+        seed: publicSeed,
+        version: APP_VERSION,
+        stats: publicStats || null,
+        wgCidrs: WG_CIDRS,
+        wgPrio: WG_PORTS_PRIORITY,
+        wgSec: WG_PORTS_SECONDARY,
+        mqIps: MASQUE_IPS,
+        mqPrio: MASQUE_PORTS_PRIORITY,
+        mqSec: MASQUE_PORTS_SECONDARY,
     });
 
     const defaultHintScript = isCustomAdminPath ? '' : `
@@ -1623,12 +1656,12 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>WarpGate · 星际跃迁门</title>
+<title>WarpGate · 光纤跃迁</title>
 <style>
-  :root{--bg:#060914;--panel:#0e1629;--line:rgba(148,163,184,0.18);--text:#f1f5f9;--muted:#94a3b8;--dim:#64748b;--cyan:#38bdf8;--teal:#2dd4bf;--indigo:#818cf8;--amber:#f59e0b;--rose:#f43f5e;--green:#22c55e}
+  :root{--bg:#060914;--panel:#0e1629;--line:rgba(148,163,184,0.18);--text:#f1f5f9;--muted:#94a3b8;--dim:#64748b;--cyan:#38bdf8;--teal:#2dd4bf;--amber:#f59e0b;--rose:#f43f5e;--green:#22c55e}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;min-height:100%;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC",sans-serif;color:var(--text);background:radial-gradient(960px 520px at 14% -12%,rgba(56,189,248,0.16),transparent 60%),radial-gradient(820px 460px at 88% 0%,rgba(45,212,191,0.14),transparent 55%),var(--bg)}
-  .wrap{max-width:1000px;margin:0 auto;padding:18px 14px 36px}
+  .wrap{max-width:940px;margin:0 auto;padding:18px 14px 34px}
   .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap}
   .brand{display:flex;align-items:center;gap:12px}
   .logo{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--cyan),var(--teal));color:#04151c;box-shadow:0 8px 24px rgba(56,189,248,0.3)}
@@ -1637,39 +1670,24 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
   .pill strong{color:var(--cyan)}
   .live-bar{font-family:ui-monospace,monospace;font-size:11px;padding:7px 12px;border-radius:10px;margin-bottom:12px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.24);color:#bae6fd}
   .panel{background:linear-gradient(180deg,rgba(20,30,54,0.78),rgba(14,22,41,0.94));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 16px 40px rgba(0,0,0,0.34)}
-  .bar-row{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
-  .seg{display:flex;gap:6px;flex:1;min-width:210px} .seg.narrow{flex:0 0 auto;min-width:auto}
-  .mode-btn{flex:1;padding:8px 10px;font-size:12px;font-weight:700;border-radius:10px;background:rgba(6,9,20,0.72);color:var(--muted);border:1px solid var(--line);cursor:pointer;white-space:nowrap}
-  .mode-btn.active{background:rgba(56,189,248,0.18);color:#e0f2fe;border-color:rgba(56,189,248,0.55)}
-  .mode-btn.hard.active{background:rgba(245,158,11,0.2);color:#fde68a;border-color:rgba(245,158,11,0.55)}
   .hud{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:12px}
   .kpi{background:rgba(6,9,20,0.62);border:1px solid var(--line);border-radius:10px;padding:8px 6px;text-align:center}
   .kpi .k{font-size:10px;color:var(--dim)} .kpi .v{font-family:ui-monospace,monospace;font-size:16px;font-weight:800;margin-top:1px}
-  .map-box{position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#070c1a;margin-bottom:12px}
-  canvas{display:block;width:100%;height:256px}
-  .mission{position:absolute;top:12px;left:50%;transform:translateX(-50%);padding:6px 16px;border-radius:999px;font-size:14px;font-weight:800;background:rgba(6,9,20,0.9);border:1.5px solid var(--cyan);color:#f0f9ff;white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,0.4)}
-  .mission.hop1{border-color:var(--indigo);color:#e0e7ff} .mission.audit{border-color:var(--amber);color:#fef3c7}
-  .timer-bar{position:absolute;bottom:0;left:0;height:4px;width:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));transition:width .06s linear}
-  .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:22px;text-align:center;background:rgba(6,9,20,0.86);backdrop-filter:blur(5px)}
-  .overlay h2{margin:0 0 8px;font-size:23px;background:linear-gradient(90deg,var(--cyan),var(--teal));-webkit-background-clip:text;background-clip:text;color:transparent}
-  .overlay p{margin:0 0 14px;font-size:13px;color:var(--muted);max-width:460px;line-height:1.65}
-  .ov-stats{font-family:ui-monospace,monospace;font-size:12px;color:#cbd5e1;background:rgba(14,22,41,0.88);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:14px;white-space:pre-line;line-height:1.65}
-  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-  .gate-card{background:rgba(6,9,20,0.72);border:1.5px solid var(--line);border-radius:14px;padding:13px 12px;text-align:left;cursor:pointer;color:var(--text);transition:transform .08s,border-color .15s,background .15s}
-  .gate-card:hover:not(:disabled){border-color:var(--cyan);background:rgba(56,189,248,0.1);transform:translateY(-2px)}
-  .gate-card:disabled{opacity:0.45;cursor:not-allowed}
-  .gate-card.ok{border-color:var(--green)!important;background:rgba(34,197,94,0.16)!important}
-  .gate-card.bad{border-color:var(--rose)!important;background:rgba(244,63,94,0.16)!important}
-  .gc-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-size:15px;font-weight:800;gap:6px}
-  .gc-proto{font-family:ui-monospace,monospace;font-size:10px;padding:2px 6px;border-radius:6px;background:rgba(56,189,248,0.14);color:var(--cyan);white-space:nowrap}
-  .gc-metrics{font-family:ui-monospace,monospace;font-size:11.5px;color:var(--muted);line-height:1.65;white-space:pre-line;word-break:break-all}
-  .btn-start{background:linear-gradient(135deg,var(--cyan),var(--teal));color:#04151c;border:0;border-radius:12px;padding:11px 28px;font-size:14px;font-weight:800;cursor:pointer}
+  .stage{position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#070c1a;margin-bottom:10px;touch-action:none;cursor:pointer}
+  canvas{display:block;width:100%;height:310px}
+  .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:22px;text-align:center;background:rgba(6,9,20,0.84);backdrop-filter:blur(5px)}
+  .overlay h2{margin:0 0 8px;font-size:24px;background:linear-gradient(90deg,var(--cyan),var(--teal));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .overlay p{margin:0 0 14px;font-size:13px;color:var(--muted);max-width:430px;line-height:1.65}
+  .legend{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-bottom:16px;font-size:12px}
+  .lg{padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(14,22,41,0.88)}
+  .ov-stats{font-family:ui-monospace,monospace;font-size:12px;color:#cbd5e1;background:rgba(14,22,41,0.9);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:14px;white-space:pre-line;line-height:1.65}
+  .btn-start{background:linear-gradient(135deg,var(--cyan),var(--teal));color:#04151c;border:0;border-radius:12px;padding:12px 30px;font-size:15px;font-weight:800;cursor:pointer}
   .btn-icon{background:rgba(14,22,41,0.88);color:var(--text);border:1px solid var(--line);padding:5px 10px;border-radius:999px;font-size:12px;cursor:pointer}
-  .feed{font-family:ui-monospace,monospace;font-size:12px;margin-top:10px;padding:9px 12px;border-radius:10px;background:rgba(6,9,20,0.58);border:1px solid var(--line);color:var(--muted);min-height:36px}
+  .feed{font-family:ui-monospace,monospace;font-size:12px;padding:8px 12px;border-radius:10px;background:rgba(6,9,20,0.58);border:1px solid var(--line);color:var(--muted);min-height:34px}
   .engine-bar{font-family:ui-monospace,monospace;font-size:10.5px;margin-top:8px;padding:6px 10px;border-radius:8px;background:rgba(6,9,20,0.46);border:1px dashed var(--line);color:var(--dim)}
   .footer{margin-top:14px;text-align:center;font-size:11px;color:var(--dim);user-select:none}
   .hide{display:none!important}
-  @media (max-width:720px){.cards{grid-template-columns:1fr}.hud{grid-template-columns:repeat(3,1fr)}canvas{height:210px}}
+  @media (max-width:680px){.hud{grid-template-columns:repeat(3,1fr)}canvas{height:260px}}
 </style>
 </head>
 <body>
@@ -1678,8 +1696,8 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
     <div class="brand">
       <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></div>
       <div>
-        <h1>WarpGate · 星际跃迁门</h1>
-        <div class="sub">两跳接力：第1跳星门入口 → 第2跳全球落地 → 包裹安检</div>
+        <h1>WarpGate · 光纤跃迁</h1>
+        <div class="sub">上下切道 · 撞绿门加速 · 躲红球 · 16 核心函数全融合</div>
       </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center">
@@ -1688,54 +1706,41 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
     </div>
   </header>
 
-  <div id="liveBanner" class="live-bar">正在同步实时脱敏跃迁世界...</div>
+  <div id="liveBanner" class="live-bar">正在同步脱敏节点世界...</div>
 
   <section class="panel">
-    <div class="bar-row">
-      <div class="seg">
-        <button id="mEndless" class="mode-btn active" onclick="setMode('endless')">🚀 两跳跃迁 (4心)</button>
-        <button id="mRush" class="mode-btn" onclick="setMode('rush')">⏱️ 60秒极速</button>
-      </div>
-      <div class="seg narrow">
-        <button id="diffEasy" class="mode-btn active" onclick="setDiff('easy')">🐣 轻松提示</button>
-        <button id="diffHard" class="mode-btn hard" onclick="setDiff('hard')">🧠 硬核 ×1.5</button>
-      </div>
-    </div>
-
     <div class="hud">
       <div class="kpi"><div class="k">得分</div><div class="v" id="hScore" style="color:var(--cyan)">0</div></div>
       <div class="kpi"><div class="k">最高</div><div class="v" id="hBest">0</div></div>
-      <div class="kpi"><div class="k">连击</div><div class="v" id="hCombo" style="color:var(--green)">0</div></div>
+      <div class="kpi"><div class="k">护盾</div><div class="v" id="hShield" style="color:var(--amber)">0</div></div>
       <div class="kpi"><div class="k">去重省流</div><div class="v" id="hDedup" style="color:var(--teal)">0%</div></div>
-      <div class="kpi"><div class="k" id="kLife">生命</div><div class="v" id="hLife" style="color:var(--rose)">♥♥♥♥</div></div>
+      <div class="kpi"><div class="k">生命</div><div class="v" id="hLife" style="color:var(--rose)">♥♥♥</div></div>
     </div>
 
-    <div class="map-box">
-      <canvas id="cv" width="940" height="256"></canvas>
-      <div id="mission" class="mission hide">准备跃迁</div>
-      <div id="timerBar" class="timer-bar"></div>
+    <div id="stage" class="stage">
+      <canvas id="cv" width="920" height="310"></canvas>
       <div id="overlay" class="overlay">
-        <h2 id="ovTitle">开启两跳星际跃迁</h2>
-        <p id="ovDesc">看清顶部任务提示，点击或按 <strong>1 / 2 / 3</strong> 完成接力：<br>① <strong>第 1 跳</strong>（选最稳优先入口 / 最强护盾）<br>② <strong>第 2 跳</strong>（按实时国家统计选最快/最低延迟落地站）<br>③ <strong>安检关</strong>（<code>parseOvpn()</code> 揪出唯一残缺包裹）</p>
+        <h2 id="ovTitle">光纤跑道就绪</h2>
+        <p id="ovDesc">按 <strong>↑ / ↓</strong>（或 <strong>W / S</strong>、<strong>直接点击跑道</strong>）切换 3 条光纤跑道：</p>
+        <div class="legend">
+          <span class="lg" style="border-color:rgba(34,197,94,0.5);color:#86efac">🟢 跃迁门：撞进去加分</span>
+          <span class="lg" style="border-color:rgba(245,158,11,0.5);color:#fcd34d">🟡 护盾：自动撞碎红球</span>
+          <span class="lg" style="border-color:rgba(244,63,94,0.5);color:#fda4af">🔴 坏包：注意躲开</span>
+        </div>
         <div id="ovStats" class="ov-stats hide"></div>
-        <button id="ovBtn" class="btn-start" onclick="startGame()">启动跃迁门</button>
+        <button id="ovBtn" class="btn-start" onclick="startGame()">开始冲刺</button>
       </div>
     </div>
 
-    <div class="cards">
-      <button id="c0" class="gate-card" onclick="pick(0)" disabled></button>
-      <button id="c1" class="gate-card" onclick="pick(1)" disabled></button>
-      <button id="c2" class="gate-card" onclick="pick(2)" disabled></button>
-    </div>
-
-    <div id="feed" class="feed">点击卡片或按键盘 1 / 2 / 3（A / S / D）完成两跳接力</div>
-    <div id="engineTag" class="engine-bar">已挂载 14 个共享纯函数：pickStratified* · computeAwgParams · scoreNode · selectBalancedNodes · parseOvpn · internBlob</div>
+    <div id="feed" class="feed">提示：键盘 ↑/↓、W/S、1/2/3，或者手机/鼠标直接点选上中下三条跑道即可移动</div>
+    <div id="engineTag" class="engine-bar">16 核心函数就绪：fnv1a32 · mulberry32 · pickStratified* · computeAwgParams · scoreNode · selectBalancedNodes · parseCsvLine · parseOvpn · internBlob · matchIpv4Cidr · buildRuleSet</div>
   </section>
 
-  <div class="footer">WarpGate <span id="verDot">v${APP_VERSION}</span> · Zero External Assets · Dual-Hop Unified Engine</div>
+  <div class="footer">WarpGate <span id="verDot">v${APP_VERSION}</span> · Zero External Assets · 100% Core-Fused Arcade</div>
 </div>
 
 <script>
+// ===== 与 Worker 核心完全同源的 16 个纯函数（单一真相源） =====
 ${sharedEngineSrc}
 
 var NL = String.fromCharCode(10);
@@ -1743,53 +1748,18 @@ var PUB = ${publicCfgJson};
 var $ = function(id){ return document.getElementById(id); };
 var cv = $('cv'), ctx = cv.getContext('2d');
 
-var HUB_META = {
-  JP: { flag: '🇯🇵', city: '东京', x: 0.78, y: 0.36 }, KR: { flag: '🇰🇷', city: '首尔', x: 0.73, y: 0.38 },
-  SG: { flag: '🇸🇬', city: '新加坡', x: 0.68, y: 0.62 }, TW: { flag: '🇹🇼', city: '台北', x: 0.74, y: 0.49 },
-  HK: { flag: '🇭🇰', city: '香港', x: 0.71, y: 0.51 }, US: { flag: '🇺🇸', city: '美国', x: 0.20, y: 0.38 },
-  CA: { flag: '🇨🇦', city: '加拿大', x: 0.29, y: 0.26 }, GB: { flag: '🇬🇧', city: '英国', x: 0.47, y: 0.26 },
-  DE: { flag: '🇩🇪', city: '德国', x: 0.53, y: 0.30 }, NL: { flag: '🇳🇱', city: '荷兰', x: 0.49, y: 0.25 },
-  FR: { flag: '🇫🇷', city: '法国', x: 0.48, y: 0.33 }, AU: { flag: '🇦🇺', city: '澳洲', x: 0.80, y: 0.76 }
-};
-var SAMPLE_CA = ['-----BEGIN CERTIFICATE-----', 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A', '-----END CERTIFICATE-----'].join(NL);
-var SAMPLE_CT = ['-----BEGIN CERTIFICATE-----', 'CERT-SHARED-RELAY-NODE-BLOCK', '-----END CERTIFICATE-----'].join(NL);
-var SAMPLE_KY = ['-----BEGIN PRIVATE KEY-----', 'KEY-SHARED-RELAY-NODE-BLOCK', '-----END PRIVATE KEY-----'].join(NL);
+var LANES = [62, 155, 248];
+var HUB_FLAGS = { JP: '🇯🇵', KR: '🇰🇷', SG: '🇸🇬', TW: '🇹🇼', HK: '🇭🇰', US: '🇺🇸', CA: '🇨🇦', GB: '🇬🇧', DE: '🇩🇪', NL: '🇳🇱', FR: '🇫🇷', AU: '🇦🇺' };
+var SAMPLE_CA = ['-----BEGIN CERTIFICATE-----', 'CA-DEMO-CERT-BLOCK', '-----END CERTIFICATE-----'].join(NL);
+var SAMPLE_CT = ['-----BEGIN CERTIFICATE-----', 'CERT-DEMO-RELAY-BLOCK', '-----END CERTIFICATE-----'].join(NL);
+var SAMPLE_KY = ['-----BEGIN PRIVATE KEY-----', 'KEY-DEMO-RELAY-BLOCK', '-----END PRIVATE KEY-----'].join(NL);
 
-function fallbackCoords(cc){ var h = fnv1a32('hub-' + cc); return { x: 0.14 + (h % 72) / 100, y: 0.2 + ((h >>> 8) % 58) / 100 }; }
-function buildLiveHubs(){
-  var st = PUB.stats, out = [];
-  if (st && st.countries) {
-    Object.keys(st.countries).forEach(function(cc){
-      var pos = HUB_META[cc] || fallbackCoords(cc), m = HUB_META[cc] || { flag: '🌐', city: cc, x: pos.x, y: pos.y }, b = st.countries[cc];
-      out.push({ cc: cc, flag: m.flag, city: m.city, x: m.x, y: m.y, avgMbps: b.avgMbps || 80, avgPing: b.avgPing || 120, avgUptimeH: b.avgUptimeH || 12, tcpAliveRate: b.tcpAliveRate });
-    });
-  }
-  if (out.length < 4) {
-    ['JP','KR','SG','US','GB','DE'].forEach(function(cc, i){
-      if (out.some(function(h){ return h.cc === cc; })) return;
-      var m = HUB_META[cc]; out.push({ cc: cc, flag: m.flag, city: m.city, x: m.x, y: m.y, avgMbps: 110 + i * 22, avgPing: 45 + i * 20, avgUptimeH: 24 + i * 18, tcpAliveRate: 0.85 });
-    });
-  }
-  return out;
-}
-var HUBS = buildLiveHubs();
-
-function renderLiveBanner(){
-  var st = PUB.stats;
-  if (st && st.poolCount > 0) {
-    var tcpTxt = st.tcpProbed ? (' · TCP 存活 ' + st.tcpAlive + '/' + st.tcpProbed) : '';
-    $('liveBanner').textContent = '🟢 实时两跳世界同步：' + st.poolCount + ' 落地 / ' + Object.keys(st.countries || {}).length + ' 国' + tcpTxt + ' · 证书去重省 ' + st.blobDedupPct + '% · 零敏感泄露';
-  } else {
-    $('liveBanner').textContent = '🟡 尚未生成后端落地快照，当前使用内置演示世界（刷新节点池后自动同步）';
-  }
-}
-
-var store = { best: {}, sound: true, diff: 'easy' };
+var store = { best: 0, sound: true };
 try {
-  var sv = JSON.parse(localStorage.getItem('wg_arcade_v1') || '{}');
-  if (sv && typeof sv === 'object') { store.best = sv.best || {}; if (typeof sv.sound === 'boolean') store.sound = sv.sound; if (sv.diff === 'hard' || sv.diff === 'easy') store.diff = sv.diff; }
+  var sv = JSON.parse(localStorage.getItem('wg_runner_v1') || '{}');
+  if (sv && typeof sv === 'object') { store.best = Number(sv.best) || 0; if (typeof sv.sound === 'boolean') store.sound = sv.sound; }
 } catch(e) {}
-function saveStore(){ try { localStorage.setItem('wg_arcade_v1', JSON.stringify(store)); } catch(e) {} }
+function saveStore(){ try { localStorage.setItem('wg_runner_v1', JSON.stringify(store)); } catch(e) {} }
 
 var audioCtx = null;
 function beep(f, d, t, v, ef){
@@ -1800,223 +1770,281 @@ function beep(f, d, t, v, ef){
   var now = audioCtx.currentTime, o = audioCtx.createOscillator(), g = audioCtx.createGain();
   o.type = t || 'sine'; o.frequency.setValueAtTime(f, now);
   if (ef) o.frequency.exponentialRampToValueAtTime(ef, now + d);
-  g.gain.setValueAtTime(v || 0.07, now); g.gain.exponentialRampToValueAtTime(0.001, now + d);
+  g.gain.setValueAtTime(v || 0.06, now); g.gain.exponentialRampToValueAtTime(0.001, now + d);
   o.connect(g); g.connect(audioCtx.destination); o.start(now); o.stop(now + d + 0.02);
 }
 function toggleSound(){ store.sound = !store.sound; saveStore(); $('btnSound').textContent = store.sound ? '🔊 音效开' : '🔇 已静音'; }
 
 var G = {
-  mode: 'endless', diff: store.diff, running: false, score: 0, combo: 0, maxCombo: 0, lives: 4, timeLeft: 60,
-  rng: null, roundNo: 0, kindRound: 'hop2', options: [], answerIdx: 0, blobDict: {}, totalRefs: 0,
-  roundLimit: 6800, roundLeft: 6800, locked: false, okCount: 0, missCount: 0,
-  lastHub: { x: 0.65, y: 0.44 }, arc: null, parts: [], lastTs: 0, raf: 0
+  running: false, score: 0, combo: 0, lives: 3, lane: 1, py: LANES[1], shield: 1, maxShield: 5,
+  rng: null, speed: 260, spawnIn: 0.6, invuln: 0, shake: 0,
+  warpSlots: [], gateHubs: [], rules: [], blobDict: {}, totalRefs: 0,
+  items: [], parts: [], floats: [], lastTs: 0, raf: 0, waveIdx: 0
 };
-function bestKey(){ return G.mode + '_' + G.diff; }
-function setMode(m){ if(G.running)return; G.mode=m; $('mEndless').classList.toggle('active',m==='endless'); $('mRush').classList.toggle('active',m==='rush'); $('kLife').textContent=m==='rush'?'倒计时':'生命'; updateHud(); }
-function setDiff(d){ if(G.running)return; G.diff=d; store.diff=d; saveStore(); $('diffEasy').classList.toggle('active',d==='easy'); $('diffHard').classList.toggle('active',d==='hard'); updateHud(); }
+
+function buildWorldFromCore(){
+  var h = fnv1a32(PUB.seed);
+  G.rng = mulberry32(h);
+  G.rules = buildRuleSet('cn', true);
+  var awg = computeAwgParams([h & 255, (h >>> 8) & 255, (h >>> 16) & 255], 'balanced');
+  G.maxShield = awg ? awg.jc : 4;
+  G.shield = Math.min(2, G.maxShield);
+
+  var wg = pickStratifiedWgSlots(PUB.wgCidrs, PUB.wgPrio, PUB.wgSec, 6, G.rng);
+  var mq = pickStratifiedMasqueSlots(PUB.mqIps, PUB.mqPrio, PUB.mqSec, 6, G.rng);
+  G.warpSlots = shuffle(wg.concat(mq), G.rng);
+
+  var rawHubs = [], st = PUB.stats;
+  if (st && st.countries) {
+    Object.keys(st.countries).forEach(function(cc){
+      var b = st.countries[cc];
+      var n = { cc: cc, proto: 'tcp', speedMbps: b.avgMbps || 90, pingMs: b.avgPing || 90, uptimeHours: b.avgUptimeH || 24, seenCount: 2, sessions: 30, score: 700000, tcpOk: (b.tcpAliveRate || 0) >= 0.5, tcpRttMs: b.avgPing || 90 };
+      n.rank = scoreNode(n); rawHubs.push(n);
+    });
+  }
+  if (rawHubs.length < 4) {
+    ['JP', 'KR', 'SG', 'US', 'DE', 'GB'].forEach(function(cc, i){
+      var n = { cc: cc, proto: 'tcp', speedMbps: 120 + i * 20, pingMs: 45 + i * 18, uptimeHours: 36, seenCount: 3, sessions: 20, score: 800000, tcpOk: true, tcpRttMs: 55 + i * 18 };
+      n.rank = scoreNode(n); rawHubs.push(n);
+    });
+  }
+  G.gateHubs = selectBalancedNodes(rawHubs, ['JP', 'KR', 'SG', 'US', 'DE', 'GB'], 8, 'all');
+
+  $('seedLabel').textContent = PUB.seed.slice(-6) + ' · ' + h.toString(16).slice(0, 6);
+  if (st && st.poolCount > 0) {
+    $('liveBanner').textContent = '🟢 实时同步：' + st.poolCount + ' 落地 / ' + Object.keys(st.countries || {}).length + ' 国 · 证书去重省 ' + st.blobDedupPct + '% · 护盾上限 jc=' + G.maxShield;
+  } else {
+    $('liveBanner').textContent = '🟡 演示节点世界就绪（后端刷新节点池后自动同步各国数据）';
+  }
+}
+
+function makeBadObstacle(){
+  // 真实调用 parseCsvLine / parseOvpn / matchIpv4Cidr 生成并判定无效/拦截目标
+  var r = randInt(0, 2, G.rng);
+  if (r === 0) {
+    var row = parseCsvLine('bad-relay,198.51.100.1,0,999,0,Unknown,XX,0,0,0,0,2wk,op,"<html>502",bad');
+    var parsed = parseOvpn('remote ' + row[1] + ' 99999' + NL + 'proto tcp', row[1]);
+    return { kind: 'bad', label: parsed ? 'OK' : '破损包裹', sub: 'parseOvpn=null' };
+  } else if (r === 1) {
+    var trapIp = '172.' + randInt(16, 31, G.rng) + '.' + randInt(1, 250, G.rng) + '.1';
+    var blocked = matchIpv4Cidr(trapIp, '172.16.0.0/12');
+    return { kind: 'bad', label: blocked ? '内网拦截' : '异常', sub: trapIp };
+  }
+  return { kind: 'bad', label: '广告追踪', sub: 'ads · REJECT' };
+}
+
+function makeGoodGate(){
+  if (randInt(0, 1, G.rng) === 0) {
+    var s = G.warpSlots[randInt(0, G.warpSlots.length - 1, G.rng)];
+    return { kind: 'gate', prio: s.tier === 'priority', label: s.proto + ' :' + s.port, sub: s.tier === 'priority' ? 'PRIORITY +25' : 'RELAY +15' };
+  }
+  var g = G.gateHubs[randInt(0, G.gateHubs.length - 1, G.rng)];
+  var flag = HUB_FLAGS[g.cc] || '🌐';
+  return { kind: 'gate', prio: g.rank >= 75, label: flag + ' ' + g.cc + ' ' + g.speedMbps + 'M', sub: 'score ' + g.rank };
+}
+
+function spawnWave(){
+  G.waveIdx += 1;
+  var lanes = shuffle([0, 1, 2], G.rng);
+  var badCount = G.score > 120 && randInt(0, 2, G.rng) === 0 ? 2 : 1;
+  var x = cv.width + 60;
+
+  // 保证至少 1 条安全/加分跑道，绝不出死局
+  for (var i = 0; i < badCount; i++) {
+    var ob = makeBadObstacle();
+    G.items.push({ x: x, lane: lanes[i], kind: 'bad', label: ob.label, sub: ob.sub, hit: false });
+  }
+  if (G.waveIdx % 5 === 0) {
+    G.items.push({ x: x, lane: lanes[badCount], kind: 'shield', label: '🛡️ 护盾', sub: 'jc=' + G.maxShield, hit: false });
+  } else {
+    var gt = makeGoodGate();
+    G.items.push({ x: x, lane: lanes[badCount], kind: 'gate', prio: gt.prio, label: gt.label, sub: gt.sub, hit: false });
+  }
+}
+
 function updateHud(){
-  $('hScore').textContent = String(G.score); $('hBest').textContent = String(store.best[bestKey()] || 0); $('hCombo').textContent = String(G.combo);
+  $('hScore').textContent = String(G.score);
+  $('hBest').textContent = String(store.best);
+  $('hShield').textContent = G.shield + '/' + G.maxShield;
   var sc = Object.keys(G.blobDict).length;
   $('hDedup').textContent = (G.totalRefs > 0 ? Math.max(0, Math.round((1 - sc / G.totalRefs) * 100)) : 0) + '%';
-  $('hLife').textContent = G.mode === 'rush' ? (Math.max(0, Math.ceil(G.timeLeft)) + 's') : (G.lives > 0 ? Array(G.lives + 1).join('♥') : '0');
-}
-
-function makeHop1Round(){
-  G.kindRound = 'hop1';
-  var wg = pickStratifiedWgSlots(PUB.wgCidrs, PUB.wgPrio, PUB.wgSec, 2, G.rng);
-  var mq = pickStratifiedMasqueSlots(PUB.mqIps, PUB.mqPrio, PUB.mqSec, 2, G.rng);
-  var all = wg.concat(mq);
-  var prioList = all.filter(function(x){ return x.tier === 'priority'; });
-  var secList = all.filter(function(x){ return x.tier !== 'priority'; });
-  var win = prioList[0] || all[0], los1 = secList[0] || all[1], los2 = secList[1] || all[2];
-  var raw = shuffle([win, los1, los2], G.rng);
-  var bestIdx = 0;
-  for (var i = 0; i < 3; i++) {
-    var h = fnv1a32(raw[i].host + ':' + raw[i].port);
-    var awg = computeAwgParams([h & 255, (h >>> 8) & 255, (h >>> 16) & 255], raw[i].tier === 'priority' ? 'strong' : 'balanced');
-    raw[i].jc = awg ? awg.jc : 4;
-    if (raw[i] === win) bestIdx = i;
-  }
-  G.options = raw; G.answerIdx = bestIdx;
-  $('mission').textContent = '🛸 第1跳：选「PRIORITY 优先入口」起跳！';
-  $('mission').className = 'mission hop1';
-  for (var c = 0; c < 3; c++) {
-    var o = raw[c], el = $('c' + c); el.className = 'gate-card'; el.disabled = false; el.textContent = '';
-    var top = document.createElement('div'); top.className = 'gc-top';
-    var nm = document.createElement('span'); nm.textContent = '[' + (c + 1) + '] ' + (o.tier === 'priority' && G.diff === 'easy' ? '⚡ ' : '') + o.proto + ' :' + o.port;
-    var pr = document.createElement('span'); pr.className = 'gc-proto'; pr.textContent = o.tier === 'priority' ? 'PRIORITY' : 'BACKUP';
-    top.appendChild(nm); top.appendChild(pr);
-    var met = document.createElement('div'); met.className = 'gc-metrics';
-    met.textContent = '入口: ' + o.host.split('.').slice(-2).join('.') + ':' + o.port + NL + '护盾 jc=' + o.jc + (G.diff === 'easy' ? (o.tier === 'priority' ? ' · 推荐优先端口' : ' · 次级备选') : '');
-    el.appendChild(top); el.appendChild(met);
-  }
-}
-
-function makeFakeOvpn(valid, defectKind, rng){
-  var p = valid ? (randInt(0, 1, rng) ? 443 : 1195) : (defectKind === 'port' ? 99999 : 443);
-  var lines = ['remote relay-' + randInt(10, 99, rng) + '.example.net ' + p, 'proto ' + (randInt(0, 2, rng) === 0 ? 'udp' : 'tcp-client'), 'cipher AES-128-CBC', 'auth SHA1'];
-  if (valid || defectKind !== 'noca') lines.push('<ca>', SAMPLE_CA, '</ca>');
-  if (valid || defectKind !== 'nokey') lines.push('<cert>', SAMPLE_CT, '</cert>', '<key>', SAMPLE_KY, '</key>');
-  return lines.join(NL);
-}
-
-function makeAuditRound(){
-  G.kindRound = 'audit';
-  var badIdx = randInt(0, 2, G.rng), defects = ['noca', 'port', 'nokey', 'html'], opts = [];
-  for (var i = 0; i < 3; i++) {
-    var isBad = (i === badIdx), dk = defects[randInt(0, defects.length - 1, G.rng)];
-    var rawText = (isBad && dk === 'html') ? '<html>502 Bad Gateway</html>' : makeFakeOvpn(!isBad, dk, G.rng);
-    var parsed = rawText.indexOf('<html') === 0 ? null : parseOvpn(rawText, '203.0.113.' + (10 + i));
-    var reason = parsed ? '配置完整 · 兼容' : (dk === 'html' ? '假 CSV / 502 网页' : (dk === 'port' ? '端口 99999 越界' : (dk === 'noca' ? '缺少 <ca> 证书' : '缺少客户端私钥')));
-    opts.push({ isBad: isBad, parsed: parsed, reason: reason, snippet: rawText.indexOf('<html') === 0 ? '<html>502 Bad Gateway</html>' : rawText.split(NL).slice(0, 3).join(NL), label: parsed ? (parsed.proto.toUpperCase() + ' :' + parsed.port + ' ' + parsed.cipher) : '异常包裹' });
-  }
-  G.options = opts; G.answerIdx = badIdx;
-  $('mission').textContent = '🔍 安检关：揪出唯一的残缺包裹！';
-  $('mission').className = 'mission audit';
-  for (var c = 0; c < 3; c++) {
-    var o = opts[c], el = $('c' + c); el.className = 'gate-card'; el.disabled = false; el.textContent = '';
-    var top = document.createElement('div'); top.className = 'gc-top';
-    var nm = document.createElement('span'); nm.textContent = '[' + (c + 1) + '] ' + (G.diff === 'easy' ? (o.isBad ? '⚠️ ' : '✅ ') : '📦 ') + '包裹 #' + (c + 1);
-    var pr = document.createElement('span'); pr.className = 'gc-proto'; pr.textContent = 'parseOvpn()';
-    top.appendChild(nm); top.appendChild(pr);
-    var met = document.createElement('div'); met.className = 'gc-metrics';
-    met.textContent = G.diff === 'easy' ? (o.reason + NL + o.label) : (o.snippet + (o.parsed ? (NL + 'ca=OK cert=OK key=OK') : (o.snippet.indexOf('<html') === 0 ? '' : (NL + (o.reason === '缺少 <ca> 证书' ? 'ca=MISSING' : (o.reason === '缺少客户端私钥' ? 'key=MISSING' : 'port=INVALID'))))));
-    el.appendChild(top); el.appendChild(met);
-  }
-}
-
-function makeHop2Round(){
-  G.kindRound = 'hop2';
-  var pool = HUBS.map(function(h){
-    var jSpd = Math.max(8, Math.round(h.avgMbps * (0.75 + G.rng() * 0.55)));
-    var jPing = Math.max(18, Math.round(h.avgPing * (0.75 + G.rng() * 0.55)));
-    var upH = Math.max(1, Math.round(h.avgUptimeH * (0.6 + G.rng() * 0.9)));
-    var tcpOk = h.tcpAliveRate === null ? null : (G.rng() < h.tcpAliveRate);
-    var n = { cc: h.cc, flag: h.flag, city: h.city, x: h.x, y: h.y, proto: randInt(0, 3, G.rng) === 0 ? 'udp' : 'tcp', speedMbps: jSpd, pingMs: jPing, uptimeHours: upH, seenCount: randInt(1, 8, G.rng), sessions: randInt(8, 180, G.rng), score: randInt(180000, 1200000, G.rng), tcpOk: tcpOk, tcpRttMs: tcpOk ? jPing + randInt(10, 60, G.rng) : null };
-    n.rank = scoreNode(n); return n;
-  });
-  G.options = shuffle(selectBalancedNodes(pool, ['JP','KR','SG','US','DE','GB'], 3, 'all'), G.rng);
-  var types = ['ping', 'speed', 'uptime', 'cc', 'rank'], t = types[randInt(0, types.length - 1, G.rng)], bestIdx = 0;
-  if (t === 'ping') { for (var i = 1; i < 3; i++) if (G.options[i].pingMs < G.options[bestIdx].pingMs) bestIdx = i; $('mission').textContent = '⚡ 第2跳：选延迟最低落地 (ms)'; }
-  else if (t === 'speed') { for (var i = 1; i < 3; i++) if (G.options[i].speedMbps > G.options[bestIdx].speedMbps) bestIdx = i; $('mission').textContent = '🚀 第2跳：选带宽最高落地 (Mbps)'; }
-  else if (t === 'uptime') { for (var i = 1; i < 3; i++) if (G.options[i].uptimeHours > G.options[bestIdx].uptimeHours) bestIdx = i; $('mission').textContent = '⏱️ 第2跳：选运行最久老站 (h)'; }
-  else if (t === 'cc') { bestIdx = randInt(0, 2, G.rng); $('mission').textContent = '✈️ 第2跳：飞往 ' + G.options[bestIdx].flag + ' ' + G.options[bestIdx].city; }
-  else { for (var i = 1; i < 3; i++) if (G.options[i].rank > G.options[bestIdx].rank) bestIdx = i; $('mission').textContent = '🏆 第2跳：选综合评分最高落地'; }
-  G.answerIdx = bestIdx; $('mission').className = 'mission';
-  for (var c = 0; c < 3; c++) {
-    var o = G.options[c], el = $('c' + c); el.className = 'gate-card'; el.disabled = false; el.textContent = '';
-    var top = document.createElement('div'); top.className = 'gc-top';
-    var nm = document.createElement('span'); nm.textContent = '[' + (c + 1) + '] ' + o.flag + ' ' + o.city;
-    var pr = document.createElement('span'); pr.className = 'gc-proto'; pr.textContent = o.proto.toUpperCase() + (o.tcpOk === true ? ' · TCP✓' : '');
-    top.appendChild(nm); top.appendChild(pr);
-    var met = document.createElement('div'); met.className = 'gc-metrics';
-    met.textContent = '延迟 ' + o.pingMs + 'ms · 带宽 ' + o.speedMbps + 'M' + NL + '运行 ' + o.uptimeHours + 'h · 活 ' + o.seenCount + ' 轮' + (G.diff === 'easy' ? (' | 分=' + o.rank) : '');
-    el.appendChild(top); el.appendChild(met);
-  }
-}
-
-function makeRound(){
-  G.roundNo += 1;
-  if (G.roundNo % 4 === 0) makeAuditRound();
-  else if (G.roundNo % 3 === 1) makeHop1Round();
-  else makeHop2Round();
-  G.roundLimit = Math.max(2800, (G.diff === 'easy' ? 7200 : 5200) - G.combo * 180);
-  G.roundLeft = G.roundLimit; G.locked = false;
+  $('hLife').textContent = G.lives > 0 ? Array(G.lives + 1).join('♥') : '0';
 }
 
 function startGame(){
-  var h = fnv1a32(PUB.seed); G.rng = mulberry32(h);
-  $('seedLabel').textContent = PUB.seed.slice(-6) + ' · ' + h.toString(16).slice(0, 6);
-  G.running = true; G.score = 0; G.combo = 0; G.maxCombo = 0; G.lives = 4; G.timeLeft = 60;
-  G.roundNo = 0; G.blobDict = {}; G.totalRefs = 0; G.okCount = 0; G.missCount = 0;
-  G.lastHub = { x: 0.65, y: 0.44 }; G.arc = null; G.parts = [];
+  buildWorldFromCore();
+  G.running = true; G.score = 0; G.combo = 0; G.lives = 3; G.lane = 1; G.py = LANES[1];
+  G.speed = 250; G.spawnIn = 0.35; G.invuln = 0; G.shake = 0; G.waveIdx = 0;
+  G.blobDict = {}; G.totalRefs = 0; G.items = []; G.parts = []; G.floats = [];
   $('overlay').classList.add('hide'); $('ovStats').classList.add('hide');
-  updateHud(); makeRound(); beep(420, 0.09, 'sine', 0.06, 630);
+  updateHud(); beep(440, 0.08, 'sine', 0.06, 660);
+  $('feed').textContent = '冲刺开始！撞绿色跃迁门加分，躲开红色坏包'; $('feed').style.color = 'var(--cyan)';
   G.lastTs = performance.now(); cancelAnimationFrame(G.raf); G.raf = requestAnimationFrame(loop);
 }
 
-function pick(idx){
-  if (!G.running || G.locked) return;
-  G.locked = true;
-  var chosen = G.options[idx], right = G.options[G.answerIdx];
-  $('c' + G.answerIdx).classList.add('ok');
-  if (idx === G.answerIdx) {
-    internBlob(G.blobDict, 'ca', SAMPLE_CA); internBlob(G.blobDict, 'ct', SAMPLE_CT); internBlob(G.blobDict, 'ky', SAMPLE_KY);
-    G.totalRefs += 3; G.okCount += 1; G.combo += 1; if (G.combo > G.maxCombo) G.maxCombo = G.combo;
-    var mult = G.diff === 'hard' ? 1.5 : 1, pts = Math.round((10 + Math.min(24, G.combo * 2) + (G.kindRound === 'audit' ? 12 : 0)) * mult);
-    G.score += pts; if (G.score > (store.best[bestKey()] || 0)) { store.best[bestKey()] = G.score; saveStore(); }
-    if (G.kindRound === 'hop2') {
-      G.arc = { from: { x: G.lastHub.x, y: G.lastHub.y }, to: { x: chosen.x, y: chosen.y }, life: 1, col: '#2dd4bf' };
-      G.lastHub = { x: chosen.x, y: chosen.y }; burst(chosen.x * cv.width, chosen.y * cv.height, '#2dd4bf', 12);
-    } else { burst(cv.width / 2, cv.height / 2, G.kindRound === 'audit' ? '#f59e0b' : '#818cf8', 14); }
-    beep(380 + Math.min(460, G.combo * 26), 0.09, 'sine', 0.06, 520 + Math.min(460, G.combo * 26));
-    $('feed').textContent = G.kindRound === 'audit' ? ('✓ 安检拦截 +' + pts + '：' + right.reason) : (G.kindRound === 'hop1' ? ('✓ 第1跳载体锁定 +' + pts + '：' + chosen.proto + ' :' + chosen.port) : ('✓ 第2跳落地 +' + pts + '：' + chosen.flag + ' ' + chosen.city + ' (' + chosen.rank + ')'));
-    $('feed').style.color = 'var(--green)';
-    $('engineTag').textContent = '刚刚调用：' + (G.kindRound === 'audit' ? 'parseOvpn()' : (G.kindRound === 'hop1' ? 'pickStratified() + computeAwgParams()' : 'scoreNode() + selectBalancedNodes()')) + ' + internBlob()';
-    updateHud(); setTimeout(function(){ if (G.running) makeRound(); }, 280);
-  } else {
-    if (idx >= 0) $('c' + idx).classList.add('bad');
-    G.combo = 0; G.missCount += 1; beep(200, 0.16, 'sawtooth', 0.06, 95);
-    $('feed').textContent = '✗ ' + (idx < 0 ? '超时' : '选错') + '！正确答案：#' + (G.answerIdx + 1);
-    $('feed').style.color = 'var(--rose)';
-    if (G.mode === 'rush') { G.timeLeft = Math.max(0, G.timeLeft - 3); updateHud(); if (G.timeLeft <= 0) { endGame(); return; } }
-    else { G.lives -= 1; updateHud(); if (G.lives <= 0) { endGame(); return; } }
-    setTimeout(function(){ if (G.running) makeRound(); }, 650);
-  }
+function moveLane(nextLane){
+  if (!G.running) return;
+  G.lane = Math.max(0, Math.min(2, nextLane));
 }
 
-function endGame(){
-  G.running = false; cancelAnimationFrame(G.raf); $('mission').classList.add('hide');
-  for (var c = 0; c < 3; c++) $('c' + c).disabled = true;
-  var tot = G.okCount + G.missCount, acc = tot ? Math.round((G.okCount / tot) * 100) : 0;
-  var savedPct = G.totalRefs > 0 ? Math.max(0, Math.round((1 - Object.keys(G.blobDict).length / G.totalRefs) * 100)) : 0;
-  $('ovTitle').textContent = G.mode === 'rush' ? '极速结束！' : '跃迁结算';
-  $('ovDesc').textContent = (G.diff === 'hard' ? '硬核 ×1.5' : '轻松提示') + ' · 本局与 WarpGate 14 个共享纯函数实时同步';
-  $('ovStats').textContent = '得分: ' + G.score + '  |  最高: ' + (store.best[bestKey()] || 0) + NL + '命中: ' + G.okCount + '/' + tot + ' (' + acc + '%)  |  最高连击: ' + G.maxCombo + NL + 'internBlob() 证书去重省流: ' + savedPct + '%';
-  $('ovStats').classList.remove('hide'); $('ovBtn').textContent = '再来一趟'; $('overlay').classList.remove('hide');
+function burst(x, y, col, n){
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, s = 40 + Math.random() * 140;
+    G.parts.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, col: col, life: 1, r: 2 + Math.random() * 2.5 });
+  }
 }
-function burst(x, y, col, cnt){ for (var i = 0; i < cnt; i++) { var a = Math.random() * Math.PI * 2, s = 35 + Math.random() * 110; G.parts.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, col: col, life: 1, r: 2 + Math.random() * 2.5 }); } }
+function addFloat(x, y, txt, col){ G.floats.push({ x: x, y: y, txt: txt, col: col, life: 1 }); }
+
 function loop(ts){
   if (!G.running) return;
   var dt = Math.min(0.05, (ts - G.lastTs) / 1000); G.lastTs = ts;
-  if (G.mode === 'rush') { G.timeLeft -= dt; if (G.timeLeft <= 0) { updateHud(); endGame(); return; } updateHud(); }
-  if (!G.locked) { G.roundLeft -= dt * 1000; $('timerBar').style.width = Math.max(0, (G.roundLeft / G.roundLimit) * 100) + '%'; if (G.roundLeft <= 0) pick(-1); }
+  G.py += (LANES[G.lane] - G.py) * Math.min(1, 20 * dt);
+  if (G.invuln > 0) G.invuln = Math.max(0, G.invuln - dt);
+  G.speed = Math.min(480, 250 + G.score * 0.35);
+
+  G.spawnIn -= dt;
+  if (G.spawnIn <= 0) {
+    spawnWave();
+    G.spawnIn = Math.max(0.85, 1.55 - (G.speed - 250) / 550);
+  }
+
+  for (var i = G.items.length - 1; i >= 0; i--) {
+    var it = G.items[i];
+    it.x -= G.speed * dt;
+    if (!it.hit && Math.abs(it.x - 115) < 30 && Math.abs(LANES[it.lane] - G.py) < 28) {
+      it.hit = true;
+      if (it.kind === 'gate') {
+        internBlob(G.blobDict, 'ca', SAMPLE_CA); internBlob(G.blobDict, 'ct', SAMPLE_CT); internBlob(G.blobDict, 'ky', SAMPLE_KY);
+        G.totalRefs += 3; G.combo += 1;
+        var pts = (it.prio ? 25 : 15) + Math.min(20, G.combo * 2);
+        G.score += pts; if (G.score > store.best) { store.best = G.score; saveStore(); }
+        beep(380 + Math.min(420, G.combo * 25), 0.08, 'sine', 0.06, 540 + Math.min(420, G.combo * 25));
+        burst(115, G.py, it.prio ? '#2dd4bf' : '#22c55e', 14);
+        addFloat(130, G.py - 18, '+' + pts, it.prio ? '#2dd4bf' : '#86efac');
+        $('feed').textContent = '✓ 通过 ' + it.label + '（已执行 internBlob 去重）'; $('feed').style.color = 'var(--green)';
+        $('engineTag').textContent = '实时调用：' + (it.sub.indexOf('score') === 0 ? 'scoreNode() + selectBalancedNodes()' : 'pickStratified()') + ' + internBlob()';
+        updateHud();
+      } else if (it.kind === 'shield') {
+        if (G.shield < G.maxShield) G.shield += 1;
+        G.score += 10; if (G.score > store.best) { store.best = G.score; saveStore(); }
+        beep(600, 0.12, 'triangle', 0.07, 860);
+        burst(115, G.py, '#f59e0b', 14); addFloat(130, G.py - 18, '+1 护盾', '#fcd34d');
+        $('engineTag').textContent = '实时调用：computeAwgParams() 补充干扰护盾 (上限 jc=' + G.maxShield + ')';
+        updateHud();
+      } else if (G.invuln <= 0) {
+        if (G.shield > 0) {
+          G.shield -= 1; G.score += 10; if (G.score > store.best) { store.best = G.score; saveStore(); }
+          beep(520, 0.14, 'triangle', 0.07, 240);
+          burst(115, G.py, '#f59e0b', 16); addFloat(130, G.py - 18, '护盾弹飞 +10', '#fcd34d');
+          $('feed').textContent = '🛡️ 护盾自动撞碎：' + it.label + ' (' + it.sub + ')'; $('feed').style.color = 'var(--amber)';
+          updateHud();
+        } else {
+          G.combo = 0; G.lives -= 1; G.invuln = 1.0; G.shake = 10;
+          beep(190, 0.18, 'sawtooth', 0.07, 90);
+          burst(115, G.py, '#f43f5e', 16); addFloat(130, G.py - 18, '-1 ♥', '#fda4af');
+          $('feed').textContent = '✗ 撞上坏包：' + it.label + ' (' + it.sub + ')'; $('feed').style.color = 'var(--rose)';
+          updateHud();
+          if (G.lives <= 0) { endGame(); return; }
+        }
+      }
+      G.items.splice(i, 1);
+      continue;
+    }
+    if (it.x < -90) {
+      if (it.kind === 'bad' && !it.hit) { G.score += 2; if (G.score > store.best) { store.best = G.score; saveStore(); } updateHud(); }
+      G.items.splice(i, 1);
+    }
+  }
+
   for (var pi = G.parts.length - 1; pi >= 0; pi--) { var pt = G.parts[pi]; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.life -= 2.2 * dt; if (pt.life <= 0) G.parts.splice(pi, 1); }
-  draw(); if (G.running) G.raf = requestAnimationFrame(loop);
+  for (var fi = G.floats.length - 1; fi >= 0; fi--) { var fl = G.floats[fi]; fl.y -= 42 * dt; fl.life -= 1.4 * dt; if (fl.life <= 0) G.floats.splice(fi, 1); }
+  draw();
+  if (G.running) G.raf = requestAnimationFrame(loop);
 }
+
+function endGame(){
+  G.running = false; cancelAnimationFrame(G.raf);
+  var sc = Object.keys(G.blobDict).length, pct = G.totalRefs > 0 ? Math.max(0, Math.round((1 - sc / G.totalRefs) * 100)) : 0;
+  $('ovTitle').textContent = '跃迁结束';
+  $('ovDesc').textContent = '本局与 WarpGate 16 个核心纯函数完全同源运行';
+  $('ovStats').textContent = '本局得分: ' + G.score + '  |  历史最高: ' + store.best + NL + 'internBlob() 证书去重省流: ' + pct + '%';
+  $('ovStats').classList.remove('hide'); $('ovBtn').textContent = '再来一局'; $('overlay').classList.remove('hide');
+}
+
+function rRect(x, y, w, h, r){
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
 function draw(){
-  var w = cv.width, h = cv.height; ctx.clearRect(0, 0, w, h);
-  ctx.strokeStyle = 'rgba(148,163,184,0.08)'; ctx.lineWidth = 1;
-  for (var x = 0; x < w; x += 60) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-  for (var y = 0; y < h; y += 52) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-  for (var i = 0; i < HUBS.length; i++) {
-    var hb = HUBS[i], isOpt = G.kindRound === 'hop2' && G.options.some(function(o){ return o.cc === hb.cc; });
-    var isCur = Math.abs(hb.x - G.lastHub.x) < 0.01 && Math.abs(hb.y - G.lastHub.y) < 0.01;
-    var px = hb.x * w, py = hb.y * h;
-    ctx.beginPath(); ctx.arc(px, py, isCur ? 8 : (isOpt ? 6 : 3.5), 0, Math.PI * 2);
-    ctx.fillStyle = isCur ? '#22c55e' : (isOpt ? '#38bdf8' : 'rgba(148,163,184,0.35)'); ctx.fill();
-    if (isOpt || isCur) { ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 12px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillText(hb.flag + ' ' + hb.city, px, py - 12); }
+  var w = cv.width, h = cv.height;
+  ctx.save();
+  if (G.shake > 0) { ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake); G.shake *= 0.8; if (G.shake < 0.4) G.shake = 0; }
+  ctx.clearRect(0, 0, w, h);
+
+  // 3 条发光光纤跑道
+  for (var l = 0; l < 3; l++) {
+    var ly = LANES[l];
+    ctx.strokeStyle = l === G.lane && G.running ? 'rgba(56,189,248,0.42)' : 'rgba(148,163,184,0.16)';
+    ctx.lineWidth = l === G.lane && G.running ? 3 : 1.5;
+    ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(w, ly); ctx.stroke();
   }
-  if (G.arc && G.arc.life > 0) {
-    var fx = G.arc.from.x * w, fy = G.arc.from.y * h, tx = G.arc.to.x * w, ty = G.arc.to.y * h;
-    ctx.save(); ctx.globalAlpha = G.arc.life; ctx.strokeStyle = G.arc.col; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.moveTo(fx, fy); ctx.quadraticCurveTo((fx + tx) / 2, Math.min(fy, ty) - 46, tx, ty); ctx.stroke();
-    ctx.restore(); G.arc.life -= 0.035;
+
+  // 物体渲染
+  for (var i = 0; i < G.items.length; i++) {
+    var it = G.items[i], iy = LANES[it.lane];
+    var col = it.kind === 'bad' ? '#f43f5e' : (it.kind === 'shield' ? '#f59e0b' : (it.prio ? '#2dd4bf' : '#22c55e'));
+    var bg = it.kind === 'bad' ? 'rgba(244,63,94,0.2)' : (it.kind === 'shield' ? 'rgba(245,158,11,0.2)' : 'rgba(34,197,94,0.18)');
+    ctx.fillStyle = bg; ctx.strokeStyle = col; ctx.lineWidth = it.prio ? 2.4 : 1.8;
+    rRect(it.x - 56, iy - 24, 112, 48, 12); ctx.fill(); ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 12px system-ui,sans-serif'; ctx.fillText(it.label, it.x, iy - 3);
+    ctx.fillStyle = col; ctx.font = '10px ui-monospace,monospace'; ctx.fillText(it.sub, it.x, iy + 14);
   }
+
+  // 玩家能量球
+  if (G.invuln <= 0 || Math.floor(G.invuln * 16) % 2 === 0) {
+    ctx.save();
+    if (G.shield > 0) {
+      ctx.strokeStyle = 'rgba(245,158,11,0.75)'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(115, G.py, 22, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = '#38bdf8'; ctx.shadowColor = '#38bdf8'; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(115, G.py, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e0f2fe'; ctx.beginPath(); ctx.arc(115, G.py, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
   for (var pi = 0; pi < G.parts.length; pi++) { var pt = G.parts[pi]; ctx.globalAlpha = Math.max(0, pt.life); ctx.fillStyle = pt.col; ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill(); }
   ctx.globalAlpha = 1;
+  for (var fi = 0; fi < G.floats.length; fi++) { var fl = G.floats[fi]; ctx.globalAlpha = Math.max(0, fl.life); ctx.fillStyle = fl.col; ctx.font = 'bold 13px ui-monospace,monospace'; ctx.textAlign = 'center'; ctx.fillText(fl.txt, fl.x, fl.y); }
+  ctx.globalAlpha = 1; ctx.restore();
 }
+
+function tapStage(clientY){
+  if (!G.running) return;
+  var rect = cv.getBoundingClientRect();
+  var ratio = (clientY - rect.top) / rect.height;
+  moveLane(ratio < 0.34 ? 0 : (ratio > 0.66 ? 2 : 1));
+}
+$('stage').addEventListener('mousedown', function(e){ tapStage(e.clientY); });
+$('stage').addEventListener('touchstart', function(e){ if (e.touches.length) tapStage(e.touches[0].clientY); }, { passive: true });
+
 document.addEventListener('keydown', function(e){
   if (!G.running) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startGame(); } return; }
   var k = e.key.toLowerCase();
-  if (k === '1' || k === 'a' || e.key === 'ArrowLeft') pick(0);
-  else if (k === '2' || k === 's' || e.key === 'ArrowDown') pick(1);
-  else if (k === '3' || k === 'd' || e.key === 'ArrowRight') pick(2);
+  if (k === 'arrowup' || k === 'w') { e.preventDefault(); moveLane(G.lane - 1); }
+  else if (k === 'arrowdown' || k === 's') { e.preventDefault(); moveLane(G.lane + 1); }
+  else if (k === '1') moveLane(0);
+  else if (k === '2') moveLane(1);
+  else if (k === '3') moveLane(2);
 });
 ${defaultHintScript}
-$('seedLabel').textContent = PUB.seed.slice(-6); $('btnSound').textContent = store.sound ? '🔊 音效开' : '🔇 已静音';
-$('diffEasy').classList.toggle('active', G.diff === 'easy'); $('diffHard').classList.toggle('active', G.diff === 'hard');
-renderLiveBanner(); draw();
+
+buildWorldFromCore();
+$('btnSound').textContent = store.sound ? '🔊 音效开' : '🔇 已静音';
+updateHud();
+draw();
 </script>
 </body>
 </html>`;
