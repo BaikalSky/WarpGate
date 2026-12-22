@@ -13,10 +13,10 @@ const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
 const REG_ENDPOINTS = [
+  { base: 'https://api.cloudflareclient.com', ver: 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' },
   { base: 'https://api.cloudflareclient.com', ver: 'v0a4471', clientVer: 'a-6.35-4471', ua: 'WARP for Android' },
-  { base: 'https://api.cloudflareclient.com', ver: 'v0a2158', clientVer: 'a-6.30-2158', ua: 'WARP for Android' },
-  { base: 'https://api.cloudflareclient.com', ver: 'v0a1922', clientVer: 'a-6.24-1922', ua: 'WARP for Android' },
-  { base: 'https://api.cloudflareclient.com', ver: 'v0i1909051800', clientVer: 'i-1.0-1909051800', ua: 'okhttp/3.12.1' },
+  { base: 'https://api.cloudflareclient.com', ver: 'v0a4005', clientVer: 'a-6.30-3596', ua: 'okhttp/3.12.1' },
+  { base: 'https://api.cloudflareclient.com', ver: 'v0a2158', clientVer: 'a-6.10-2158', ua: 'okhttp/3.12.1' },
 ];
 
 const WG_CIDRS = ['162.159.192', '162.159.193', '162.159.195', '162.159.204', '188.114.96', '188.114.97', '188.114.98', '188.114.99'];
@@ -24,6 +24,7 @@ const WG_PORTS_PRIORITY = [2408, 4500];
 const WG_PORTS_SECONDARY = [500, 1701];
 
 const MASQUE_IPS = ['162.159.198.1', '162.159.198.2', '162.159.199.1', '162.159.199.2'];
+const MASQUE_H2_CIDRS = ['162.159.198', '162.159.199'];
 const MASQUE_PORTS_PRIORITY = [443, 8443, 4443, 4500];
 const MASQUE_PORTS_SECONDARY = [500, 1701, 8095];
 const MASQUE_SNIS = ['consumer-masque.cloudflareclient.com'];
@@ -520,7 +521,7 @@ async function generateP256Pair() {
   return { privateKey: ensureSec1P256(bytesToB64(new Uint8Array(privBuf))), publicKey: bytesToB64(new Uint8Array(pubBuf)) };
 }
 async function cfRegPost(bodyObj) {
-  const order = shuffle([...REG_ENDPOINTS]); let lastErr = '';
+  const order = [...REG_ENDPOINTS]; let lastErr = '';
   for (const ep of order) {
     try {
       const res = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg`, { method: 'POST', headers: { 'User-Agent': ep.ua, 'CF-Client-Version': ep.clientVer, 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify(bodyObj) });
@@ -536,7 +537,7 @@ async function registerWireGuard() {
   const keys = await generateX25519Pair();
   const { obj } = await cfRegPost({ key: keys.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() });
   const peer = obj?.config?.peers?.[0] || {}, addrs = obj?.config?.interface?.addresses || {};
-  let resArr = [0, 0, 0]; try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch {}
+  let resArr = [0, 0, 0]; try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch { }
   const cred = { deviceId: obj.id, token: obj.token, privateKey: keys.privateKey, publicKey: keys.publicKey, peerPublicKey: peer.public_key || DEFAULT_WG_PEER_PUB, ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', reserved: resArr, updatedAt: new Date().toISOString() };
   if (!isValidWgCred(cred)) throw new Error('注册返回的 WireGuard 凭证不完整');
   return cred;
@@ -625,7 +626,7 @@ async function probeTcpOne(connectFn, host, port) {
     await Promise.race([socket.opened, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), TCP_PROBE_TIMEOUT_MS); })]);
     return { tcpOk: true, tcpRttMs: Math.max(1, Date.now() - t0) };
   } catch { return { tcpOk: false, tcpRttMs: null }; }
-  finally { if (timer) clearTimeout(timer); if (socket) { try { socket.close().catch(() => {}); } catch {} } }
+  finally { if (timer) clearTimeout(timer); if (socket) { try { socket.close().catch(() => { }); } catch { } } }
 }
 async function probePoolTcp(nodes) {
   const connectFn = await loadSocketConnect();
@@ -743,7 +744,7 @@ async function refreshPool(env, opts = {}) {
         await bumpWeekly(env, 'refreshOk');
         return pool;
       } catch (e) {
-        await Promise.all([env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => {}), bumpWeekly(env, 'refreshFail')]);
+        await Promise.all([env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => { }), bumpWeekly(env, 'refreshFail')]);
         throw e;
       }
     })().finally(() => { PENDING.refresh = null; });
@@ -1076,9 +1077,31 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   }
   if (mqReady && masqueCount > 0) {
     const mqPriv = ensureSec1P256(masque.privateKey), mqPub = normalizePemKey(masque.peerPublicKey);
+    const usedH2Hosts = new Set();
     for (const net of ['h3', 'h2']) {
       const mqSlots = pickStratifiedMasqueSlots(MASQUE_IPS, MASQUE_PORTS_PRIORITY, MASQUE_PORTS_SECONDARY, masqueCount, rng);
-      for (const ep of mqSlots) warpNodes.push({ proto: net, name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${ep.host.split('.').slice(-2).join('.')}-${ep.port}`, server: ep.host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub, ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net });
+      for (const ep of mqSlots) {
+        let host = ep.host;
+        if (net === 'h2') {
+          // H2 (TCP) 保留原有 /24 分布与端口保底，将尾段放开至 .1-.254 且同批去重
+          const parts = ep.host.split('.');
+          const cidr = MASQUE_H2_CIDRS.includes(parts.slice(0, 3).join('.'))
+            ? parts.slice(0, 3).join('.')
+            : MASQUE_H2_CIDRS[randInt(0, MASQUE_H2_CIDRS.length - 1, rng)];
+          let oct = randInt(1, 254, rng);
+          while (usedH2Hosts.has(`${cidr}.${oct}`) && usedH2Hosts.size < MASQUE_H2_CIDRS.length * 254) {
+            oct = (oct % 254) + 1;
+          }
+          host = `${cidr}.${oct}`;
+          usedH2Hosts.add(host);
+        }
+        warpNodes.push({
+          proto: net,
+          name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${host.split('.').slice(-2).join('.')}-${ep.port}`,
+          server: host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub,
+          ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net,
+        });
+      }
     }
   }
 
