@@ -1,0 +1,8 @@
+.dev.vars
+.wrangler/
+node_modules/
+warpgate-backup-*.json
+*.yaml
+*.pem
+*.log
+.DS_Store

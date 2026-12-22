@@ -1,0 +1,154 @@
+name: WarpGate CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 0 * * 1'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        run: node --check _worker.js
+
+      - name: Install mihomo
+        run: |
+          VER=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep -oE '"tag_name":\s*"[^"]+"' | cut -d'"' -f4)
+          echo "Testing with mihomo ${VER}"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${VER}/mihomo-linux-amd64-${VER}.gz" -o mihomo.gz
+          gunzip -f mihomo.gz
+          chmod +x mihomo
+          ./mihomo -v
+
+      - name: Run full unit & security assertions + validate dual-hop YAML with mihomo -t
+        run: |
+          mkdir -p /tmp/mihomo
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci-key.pem -out /tmp/ci-cert.pem -days 1 -subj "/CN=warpgate-ci" 2>/dev/null
+          cat << 'EOF' > ./.ci-test.mjs
+          import assert from 'node:assert/strict';
+          import vm from 'node:vm';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import worker from './_worker.js';
+
+          const token = 'c'.repeat(48);
+          const certPem = readFileSync('/tmp/ci-cert.pem', 'utf8').trim();
+          const keyPem = readFileSync('/tmp/ci-key.pem', 'utf8').trim();
+
+          const kpWg = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+          const wgPriv = Buffer.from(await crypto.subtle.exportKey('pkcs8', kpWg.privateKey)).subarray(-32).toString('base64');
+          const wgPeer = Buffer.from(await crypto.subtle.exportKey('raw', kpWg.publicKey)).toString('base64');
+
+          const kpMq = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+          const mqPriv = Buffer.from(await crypto.subtle.exportKey('pkcs8', kpMq.privateKey)).toString('base64');
+          const mqPeer = Buffer.from(await crypto.subtle.exportKey('spki', kpMq.publicKey)).toString('base64');
+
+          const pool = {
+            version: 2,
+            updatedAt: new Date().toISOString(),
+            ts: Date.now(),
+            totalParsed: 2,
+            tcpProbed: 2,
+            tcpAlive: 2,
+            countries: ['JP', 'US'],
+            blobs: { ca_1: certPem, ct_1: certPem, ky_1: keyPem },
+            nodes: [
+              { hostName: 'vpn-jp-1', server: '203.0.113.10', port: 443, proto: 'tcp', cc: 'JP', score: 900000, pingMs: 42, speedMbps: 180, uptimeHours: 48, seenCount: 3, tcpOk: true, tcpRttMs: 55, sessions: 12, rank: 92, cipher: 'AES-128-CBC', auth: 'SHA1', dataCiphers: ['AES-128-CBC'], dataCiphersFallback: 'AES-128-CBC', compLzo: '', keyDirection: '', caRef: 'ca_1', certRef: 'ct_1', keyRef: 'ky_1', taRef: '', tcRef: '', tcv2Ref: '' },
+              { hostName: 'vpn-us-1', server: '203.0.113.20', port: 443, proto: 'tcp', cc: 'US', score: 850000, pingMs: 140, speedMbps: 220, uptimeHours: 72, seenCount: 4, tcpOk: true, tcpRttMs: 155, sessions: 15, rank: 88, cipher: 'AES-128-CBC', auth: 'SHA1', dataCiphers: ['AES-128-CBC'], dataCiphersFallback: 'AES-128-CBC', compLzo: '', keyDirection: '', caRef: 'ca_1', certRef: 'ct_1', keyRef: 'ky_1', taRef: '', tcRef: '', tcv2Ref: '' },
+            ],
+          };
+
+          const pubStats = {
+            version: 1, updatedAt: pool.updatedAt, poolCount: 2, totalParsed: 2, tcpProbed: 2, tcpAlive: 2, blobDedupPct: 67,
+            countries: { JP: { count: 1, avgMbps: 180, avgPing: 42, avgUptimeH: 48, tcpAliveRate: 1 }, US: { count: 1, avgMbps: 220, avgPing: 140, avgUptimeH: 72, tcpAliveRate: 1 } },
+          };
+
+          const store = new Map([
+            ['wg:auth:subToken', token],
+            ['wg:warp:wg:v1', JSON.stringify({ deviceId: '12345678-test', privateKey: wgPriv, peerPublicKey: wgPeer, ipv4: '172.16.0.2', ipv6: '2606:4700:110::2', reserved: [1, 2, 3], updatedAt: new Date().toISOString() })],
+            ['wg:warp:masque:v1', JSON.stringify({ deviceId: '87654321-test', privateKey: mqPriv, peerPublicKey: mqPeer, ipv4: '172.16.0.2', ipv6: '2606:4700:110::2', updatedAt: new Date().toISOString() })],
+            ['wg:gate:pool:v1', JSON.stringify(pool)],
+            ['wg:gate:publicStats:v1', JSON.stringify(pubStats)],
+            ['wg:cfg:settings:v1', JSON.stringify({ wgCount: 8, masqueCount: 4, gateCount: 16, awgMode: 'balanced', chainMode: true, preferredCcs: ['JP', 'US'], protoFilter: 'all', countryGroups: true, rulesMode: 'cn', adBlock: true, enableIpv6: true })],
+          ]);
+          const env = {
+            ADMIN: 'StrongPass_CI_123456',
+            KV: {
+              async get(k, t) { const v = store.get(k) ?? null; return v && t === 'json' ? JSON.parse(v) : v; },
+              async put(k, v) { store.set(k, v); },
+              async delete(k) { store.delete(k); },
+            },
+          };
+          const ctx = { waitUntil() {} };
+
+          function checkScript(html, label) {
+            const m = html.match(/<script>([\s\S]*?)<\/script>/);
+            assert.ok(m, `${label} missing <script>`);
+            new vm.Script(m[1], { filename: `${label}.inline.js` });
+          }
+
+          // 1. 前台游戏语法 + 脱敏统计注入 + 真实证书/密钥/IP 零泄露
+          const gHtml = await (await worker.fetch(new Request('https://ci.example.com/'), env, ctx)).text();
+          assert.ok(gHtml.includes('WarpGate'));
+          assert.ok(gHtml.includes('"blobDedupPct":67'));
+          assert.ok(!gHtml.includes(token) && !gHtml.includes('203.0.113.10') && !gHtml.includes(wgPriv));
+          const certLine = certPem.split(/\r?\n/)[1].slice(0, 24);
+          const keyLine = keyPem.split(/\r?\n/)[1].slice(0, 24);
+          assert.ok(certLine.length >= 20 && keyLine.length >= 20);
+          assert.ok(!gHtml.includes(certLine) && !gHtml.includes(keyLine));
+          checkScript(gHtml, 'game');
+
+          // 2. 后台 + 自定义 ADMIN_PATH 零泄露
+          const aHtml = await (await worker.fetch(new Request('https://ci.example.com/admin'), env, ctx)).text();
+          assert.ok(aHtml.includes('WarpGate'));
+          checkScript(aHtml, 'admin');
+
+          const secretEnv = { ...env, ADMIN_PATH: '/wg-vault-99' };
+          const sgHtml = await (await worker.fetch(new Request('https://ci.example.com/'), secretEnv, ctx)).text();
+          assert.ok(!sgHtml.includes("'/admin'") && !sgHtml.includes('/wg-vault-99'));
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/admin'), secretEnv, ctx)).status, 404);
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/wg-vault-99'), secretEnv, ctx)).status, 200);
+
+          // 3. /health + 两跳 YAML + ETag/304 + &chain=0
+          const h = await (await worker.fetch(new Request('https://ci.example.com/health'), env, ctx)).json();
+          assert.equal(h.app, 'WarpGate');
+          assert.equal(h.wgReady, true);
+          assert.equal(h.poolCount, 2);
+
+          const subRes = await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}`), env, ctx);
+          assert.equal(subRes.status, 200);
+          assert.equal(subRes.headers.get('profile-title'), 'WarpGate');
+          const etag1 = subRes.headers.get('etag');
+          const cnYaml = await subRes.text();
+          assert.ok(cnYaml.includes('type: wireguard') && cnYaml.includes('type: masque') && cnYaml.includes('type: openvpn'));
+          assert.ok(cnYaml.includes('dialer-proxy: "🛟 WARP载体"'));
+          assert.ok(cnYaml.includes('name: "🛟 WARP载体"'));
+          assert.ok(cnYaml.includes('🛟 仅用WARP高速直出'));
+          assert.ok(cnYaml.includes('🛡️ 广告拦截'));
+          assert.equal((await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}`, { headers: { 'If-None-Match': etag1 } }), env, ctx)).status, 304);
+
+          const noChainYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&chain=0`), env, ctx)).text();
+          assert.ok(!noChainYaml.includes('dialer-proxy: "🛟 WARP载体"'));
+
+          // 4. Bearer 防爆破 + IPv6 /64
+          for (let i = 0; i < 5; i++) {
+            assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:7:7::1' } }), env, ctx)).status, 401);
+          }
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:7:7::88' } }), env, ctx)).status, 429);
+
+          // 5. 导出两跳 minimal YAML 交由真 mihomo -t 校验
+          const minYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), env, ctx)).text();
+          writeFileSync('/tmp/warpgate-test.yaml', minYaml);
+          console.log('All WarpGate v1.0.0 assertions passed!');
+          EOF
+          node ./.ci-test.mjs
+          rm -f ./.ci-test.mjs
+          ./mihomo -d /tmp/mihomo -t -f /tmp/warpgate-test.yaml
