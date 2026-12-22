@@ -772,7 +772,7 @@ async function registerWireGuard() {
   });
   const peer = obj?.config?.peers?.[0] || {}, addrs = obj?.config?.interface?.addresses || {};
   let resArr = [0, 0, 0];
-  try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch {}
+  try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch { }
   const cred = {
     deviceId: obj.id, token: obj.token, privateKey: keys.privateKey, publicKey: keys.publicKey,
     peerPublicKey: peer.public_key || DEFAULT_WG_PEER_PUB,
@@ -876,7 +876,7 @@ async function probeTcpOne(connectFn, host, port) {
   } catch { return { tcpOk: false, tcpRttMs: null }; }
   finally {
     if (timer) clearTimeout(timer);
-    if (socket) { try { socket.close().catch(() => {}); } catch {} }
+    if (socket) { try { socket.close().catch(() => { }); } catch { } }
   }
 }
 
@@ -1048,7 +1048,7 @@ async function refreshPool(env, opts = {}) {
         await env.KV.delete(KV_KEYS.REFRESH_BACKOFF);
         return pool;
       } catch (e) {
-        await env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => {});
+        await env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => { });
         throw e;
       }
     })().finally(() => { PENDING.refresh = null; });
@@ -2068,7 +2068,7 @@ buildWorldFromCore(); $('btnSound').textContent = store.sound ? '🔊 音效开'
 }
 
 /* ============================================================================
- *  隐藏后台管理面板（/admin 或 env.ADMIN_PATH）
+ *  隐藏后台管理面板（/admin 或 env.ADMIN_PATH）— 带参数说明与场景链接生成器
  * ============================================================================ */
 
 function buildAdminHtml(adminPath) {
@@ -2079,10 +2079,10 @@ function buildAdminHtml(adminPath) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WarpGate · 管理控制台</title>
 <style>
-  :root{--bg:#060914;--surface:#0e1629;--line:rgba(148,163,184,0.16);--line-strong:rgba(148,163,184,0.28);--text:#f1f5f9;--muted:#94a3b8;--dim:#64748b;--accent:#38bdf8;--accent-2:#2dd4bf;--ok:#22c55e;--ok-bg:rgba(34,197,94,0.12);--err:#ef4444;--err-bg:rgba(239,68,68,0.12);--radius:14px;--shadow:0 18px 48px rgba(0,0,0,0.42)}
+  :root{--bg:#060914;--surface:#0e1629;--line:rgba(148,163,184,0.16);--line-strong:rgba(148,163,184,0.28);--text:#f1f5f9;--muted:#94a3b8;--dim:#64748b;--accent:#38bdf8;--accent-2:#2dd4bf;--ok:#22c55e;--ok-bg:rgba(34,197,94,0.12);--warn:#f59e0b;--warn-bg:rgba(245,158,11,0.14);--err:#ef4444;--err-bg:rgba(239,68,68,0.12);--radius:14px;--shadow:0 18px 48px rgba(0,0,0,0.42)}
   *{box-sizing:border-box} html,body{height:100%}
   body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC",sans-serif;background:radial-gradient(900px 480px at 15% -10%,rgba(56,189,248,0.14),transparent 60%),radial-gradient(760px 420px at 88% 0%,rgba(45,212,191,0.12),transparent 55%),var(--bg);color:var(--text);line-height:1.5;padding:24px 16px 48px}
-  .wrap{max-width:940px;margin:0 auto} .hide{display:none!important}
+  .wrap{max-width:960px;margin:0 auto} .hide{display:none!important}
   .login-wrap{min-height:calc(100vh - 96px);display:flex;align-items:center;justify-content:center}
   .login-card{width:100%;max-width:400px;background:linear-gradient(180deg,rgba(20,30,54,0.92),rgba(14,22,41,0.96));border:1px solid var(--line-strong);border-radius:18px;padding:32px 28px;box-shadow:var(--shadow)}
   .brand-mark{width:44px;height:44px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#04151c;margin-bottom:14px}
@@ -2093,27 +2093,39 @@ function buildAdminHtml(adminPath) {
   .sub-brand{font-size:12px;color:var(--muted)}
   .card{background:linear-gradient(180deg,rgba(20,30,54,0.72),rgba(14,22,41,0.9));border:1px solid var(--line);border-radius:var(--radius);padding:20px;margin-bottom:16px}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
-  .card-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .card-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
   .stat{background:rgba(6,9,20,0.55);border:1px solid var(--line);border-radius:12px;padding:14px}
   .stat-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:13px;font-weight:600}
   .badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:rgba(14,22,41,0.8)}
   .badge .dot{width:6px;height:6px;border-radius:50%;background:var(--dim)}
   .badge.ok{color:var(--ok);border-color:rgba(34,197,94,0.35);background:var(--ok-bg)} .badge.ok .dot{background:var(--ok)}
+  .badge.warn{color:var(--warn);border-color:rgba(245,158,11,0.4);background:var(--warn-bg)} .badge.warn .dot{background:var(--warn)}
   .badge.err{color:var(--err);border-color:rgba(239,68,68,0.35);background:var(--err-bg)} .badge.err .dot{background:var(--err)}
   .stat-meta{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);line-height:1.65;white-space:pre-line;word-break:break-all}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .input-group{display:flex;gap:8px;align-items:stretch;width:100%;margin-bottom:10px} .input-group input{flex:1;min-width:0}
   input[type=text],input[type=password],input[type=url],input[type=number],select,textarea{width:100%;background:rgba(6,9,20,0.75);border:1px solid var(--line-strong);color:var(--text);border-radius:10px;padding:9px 12px;font-family:ui-monospace,monospace;font-size:13px}
-  select{font-family:inherit} input[type=number]{width:88px;text-align:center} textarea{min-height:96px;resize:vertical}
+  select{font-family:inherit} input[type=number]{width:100px;text-align:center} textarea{min-height:96px;resize:vertical}
   .opt-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
-  .opt-box{background:rgba(6,9,20,0.48);border:1px solid var(--line);border-radius:12px;padding:12px}
+  .opt-box{background:rgba(6,9,20,0.48);border:1px solid var(--line);border-radius:12px;padding:12px 13px}
   .opt-box.full{grid-column:1 / -1}
-  .field-label{font-size:12px;color:var(--muted);margin-bottom:6px;display:block}
-  .check-row{display:flex;gap:14px;flex-wrap:wrap;align-items:center;padding-top:4px}
-  .check-item{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
-  .check-item input{width:16px;height:16px;accent-color:var(--accent)}
+  .field-label{font-size:12px;color:var(--text);font-weight:600;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+  .param-tag{font-family:ui-monospace,monospace;font-size:10.5px;font-weight:500;padding:1px 6px;border-radius:6px;background:rgba(56,189,248,0.12);color:var(--accent)}
+  .field-hint{font-size:11.5px;color:var(--muted);line-height:1.55;margin-top:6px}
+  .check-list{display:flex;flex-direction:column;gap:8px;padding-top:2px}
+  .check-row-item{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;cursor:pointer}
+  .check-row-item input{width:16px;height:16px;accent-color:var(--accent);margin-top:2px;flex-shrink:0}
+  .check-desc{color:var(--muted);font-size:11.5px;display:block;margin-top:1px}
+  .sub-box{background:rgba(6,9,20,0.45);border:1px solid var(--line);border-radius:12px;padding:12px 13px;margin-bottom:10px}
+  .sub-box.custom{border-color:rgba(45,212,191,0.35);background:rgba(45,212,191,0.04)}
+  .preset-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:10px}
+  .preset-card{background:rgba(6,9,20,0.58);border:1px solid var(--line);border-radius:10px;padding:10px 11px;display:flex;flex-direction:column;gap:4px}
+  .preset-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12.5px;font-weight:600}
+  .preset-desc{font-size:11px;color:var(--muted);line-height:1.45}
+  .preset-param{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--accent);word-break:break-all}
   button,.btn-link{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#04151c;border:0;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:700;cursor:pointer;text-decoration:none;white-space:nowrap}
+  button.sm,.btn-link.sm{padding:5px 10px;font-size:11.5px;border-radius:8px}
   button.sec,.btn-link.sec{background:rgba(51,65,85,0.75);color:var(--text);border:1px solid var(--line)}
   button.danger{background:var(--err-bg);color:#fca5a5;border:1px solid rgba(239,68,68,0.35)}
   button:disabled{opacity:0.5;cursor:not-allowed}
@@ -2181,42 +2193,120 @@ function buildAdminHtml(adminPath) {
 
     <section class="card">
       <div class="card-head">
-        <div class="card-title">3. 统一 mihomo 订阅链接</div>
+        <div class="card-title">3. 统一订阅链接与场景生成器</div>
         <div class="row">
           <button id="btnRotate" class="sec" onclick="rotateSeed()">换一批 WARP IP</button>
           <button id="btnReset" class="danger" onclick="resetToken()">重置 Token</button>
         </div>
       </div>
-      <span class="field-label">主订阅链接（默认两跳 + 国家分组 + 去广告 + 备选纯WARP直出 · profile-title: WarpGate）</span>
-      <div class="input-group"><input id="subUrl" type="text" readonly><button onclick="copyUrl('subUrl')">复制主链接</button></div>
-      <div class="row" style="margin-bottom:10px">
-        <a id="openClash" class="btn-link" href="#">一键导入 Clash / FlClash</a>
-        <a id="openClashMeta" class="btn-link sec" href="#">唤起 Clash Meta (安卓)</a>
+
+      <div class="sub-box">
+        <div class="field-label">默认主订阅链接 <span class="param-tag">随「保存配置」生效</span></div>
+        <div class="input-group" style="margin-bottom:6px"><input id="subUrl" type="text" readonly><button onclick="copyUrl('subUrl')">复制主链接</button></div>
+        <div class="row">
+          <a id="openClash" class="btn-link sm" href="#">一键导入 Clash / FlClash</a>
+          <a id="openClashMeta" class="btn-link sec sm" href="#">唤起 Clash Meta (安卓)</a>
+        </div>
+        <div class="field-hint">不附带额外参数，永远自动读取你在下方点击「保存配置」存进 KV 的默认设置。</div>
       </div>
-      <span class="field-label">极简规则备用链接（&amp;rules=minimal，无 Geo 库环境使用）</span>
-      <div class="input-group"><input id="subMinimal" type="text" readonly><button class="sec" onclick="copyUrl('subMinimal')">复制备用</button></div>
-      <div class="chips"><span class="chip">&amp;chain=0|1</span><span class="chip">&amp;compat=standard|strict</span><span class="chip">&amp;cc=JP,KR,US</span><span class="chip">&amp;max=16</span><span class="chip">&amp;awg=balanced|strong|off</span></div>
+
+      <div class="sub-box custom">
+        <div class="field-label">当前参数专属链接（实时联动第 4 步） <span class="param-tag">独立于默认值</span></div>
+        <div class="input-group" style="margin-bottom:6px"><input id="subCustom" type="text" readonly><button class="sec" onclick="copyUrl('subCustom')">复制专属链接</button></div>
+        <div class="row">
+          <a id="openCustomClash" class="btn-link sm" href="#">导入此专属配置</a>
+          <span class="field-hint" style="margin:0">调整第 4 步任意选项都会实时生成此链接；若想把它变成全局默认，直接点「保存配置」。</span>
+        </div>
+      </div>
+
+      <div class="field-label" style="margin-top:12px">常用场景快捷订阅（无需改默认配置，按设备需要直接复制）</div>
+      <div id="presetGrid" class="preset-grid"></div>
     </section>
 
     <section class="card">
-      <div class="card-head"><div class="card-title">4. 默认订阅参数</div><button id="btnSave" onclick="saveSettings()">保存配置</button></div>
+      <div class="card-head">
+        <div class="card-title">4. 默认订阅参数（每项均可保存为默认值） <span id="dirtyBadge" class="badge ok"><span class="dot"></span>已保存</span></div>
+        <button id="btnSave" onclick="saveSettings()">保存配置</button>
+      </div>
       <div class="opt-grid">
-        <div class="opt-box"><label class="field-label" for="preferredCcs">优先落地国家（逗号分隔）</label><input id="preferredCcs" type="text" placeholder="JP,KR,US,SG,TW,DE,GB,CA"></div>
-        <div class="opt-box"><label class="field-label" for="compatMode">内核兼容模式</label><select id="compatMode"><option value="standard">标准优化（含 BBR / arc / 内网免嗅探）</option><option value="strict">严格兼容（适用 concord / 旧内核）</option></select></div>
-        <div class="opt-box"><label class="field-label" for="awgMode">WARP 混淆档位</label><select id="awgMode"><option value="balanced">AmneziaWG 均衡</option><option value="strong">AmneziaWG 增强</option><option value="off">纯 WireGuard</option></select></div>
-        <div class="opt-box"><label class="field-label" for="protoFilter">OpenVPN 协议</label><select id="protoFilter"><option value="all">全部（TCP + UDP）</option><option value="tcp">仅 TCP（两跳最稳）</option><option value="udp">仅 UDP</option></select></div>
-        <div class="opt-box"><label class="field-label" for="rulesMode">默认分流规则</label><select id="rulesMode"><option value="cn">完整分流（零 DNS 泄漏）</option><option value="minimal">极简规则（免 Geo 库）</option></select></div>
-        <div class="opt-box"><label class="field-label" for="wgCount">WARP AWG 数量 (1-24)</label><input id="wgCount" type="number" min="1" max="24"></div>
-        <div class="opt-box"><label class="field-label" for="masqueCount">MASQUE H2/QUIC 各 (0-16)</label><input id="masqueCount" type="number" min="0" max="16"></div>
-        <div class="opt-box"><label class="field-label" for="gateCount">OpenGate 落地数 (2-32)</label><input id="gateCount" type="number" min="2" max="32"></div>
-        <div class="opt-box full"><label class="field-label" for="probeUrl">测速地址（勿填本域名）</label><input id="probeUrl" type="url" placeholder="http://www.gstatic.com/generate_204"></div>
-        <div class="opt-box full"><div class="check-row">
-          <label class="check-item"><input id="chainMode" type="checkbox">启用两跳 (WARP→OpenGate)</label>
-          <label class="check-item"><input id="countryGroups" type="checkbox">按国家建自动分组</label>
-          <label class="check-item"><input id="adBlock" type="checkbox">默认去广告</label>
-          <label class="check-item"><input id="enableIpv6" type="checkbox">IPv6 双栈</label>
-          <label class="check-item"><input id="autoRotate" type="checkbox">6h 自动换 WARP IP</label>
-        </div></div>
+        <div class="opt-box">
+          <label class="field-label" for="preferredCcs">优先落地国家 <span class="param-tag">&amp;cc=</span></label>
+          <input id="preferredCcs" type="text" placeholder="JP,KR,US,SG,TW,DE,GB,CA" oninput="onParamChange()">
+          <div class="field-hint">填写两位国家代码（逗号分隔）。保存为默认值时按顺序<b>优先均衡挑选</b>，不足时由其他国家补齐；若通过 URL 参数 <code>&amp;cc=JP,KR</code> 传入，则会<b>严格筛选</b>仅返回这些国家。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="gateCount">OpenGate 落地数 (2-32) <span class="param-tag">&amp;max=</span></label>
+          <input id="gateCount" type="number" min="2" max="32" oninput="onParamChange()">
+          <div class="field-hint">控制输出的 OpenVPN 落地节点数量。手机/弱设备建议 <b>8-12</b>（YAML 小、测速快）；桌面主力推荐 <b>16-24</b>（国家多、容灾稳）。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="compatMode">内核兼容模式 <span class="param-tag">&amp;compat=</span></label>
+          <select id="compatMode" onchange="onParamChange()">
+            <option value="standard">standard · 标准优化（推荐 mihomo）</option>
+            <option value="strict">strict · 严格兼容（推荐 concord / 旧内核）</option>
+          </select>
+          <div class="field-hint"><b>standard</b> 启用双层 BBR、ARC DNS 缓存、内网免嗅探，适合新版 Go mihomo；<b>strict</b> 去除扩展字段，若 concord 或旧客户端报未知键告警/隔离节点时切换。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="awgMode">WARP 混淆档位 <span class="param-tag">&amp;awg=</span></label>
+          <select id="awgMode" onchange="onParamChange()">
+            <option value="balanced">balanced · AmneziaWG 均衡（推荐）</option>
+            <option value="strong">strong · AmneziaWG 增强（强干扰网络）</option>
+            <option value="off">off · 纯 WireGuard（无混淆）</option>
+          </select>
+          <div class="field-hint">三档<b>数据加密安全性完全相同</b>。<b>balanced</b> 适合大多数宽带；<b>strong</b> 适合针对 UDP 特征强限速的环境；<b>off</b> 适合部分会丢弃随机垃圾包的老旧路由器/严格 NAT。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="protoFilter">OpenVPN 协议筛选 <span class="param-tag">&amp;proto=</span></label>
+          <select id="protoFilter" onchange="onParamChange()">
+            <option value="all">all · 全部（TCP 自动优先加权）</option>
+            <option value="tcp">tcp · 仅 TCP（两跳最稳、无分片）</option>
+            <option value="udp">udp · 仅 UDP（节点较少）</option>
+          </select>
+          <div class="field-hint">两跳模式下（跑在 MTU 1280 的 WARP 里），<b>TCP</b> 自动协商 MSS 不易分片丟包；默认选 <b>all</b> 时算法已自动给 TCP 加 +6 权重。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="rulesMode">默认分流规则 <span class="param-tag">&amp;rules=</span></label>
+          <select id="rulesMode" onchange="onParamChange()">
+            <option value="cn">cn · 完整分流（国内直连 + 零 DNS 泄漏）</option>
+            <option value="minimal">minimal · 极简规则（免 Geo 数据库）</option>
+          </select>
+          <div class="field-hint">主流 GUI 客户端（FlClash / Clash Verge / Mihomo Party）选 <b>cn</b>；无 <code>geosite.dat</code> / <code>geoip.metadb</code> 的纯离线命令行内核选 <b>minimal</b>。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="wgCount">WARP AWG 载体数量 (1-24)</label>
+          <input id="wgCount" type="number" min="1" max="24" oninput="onParamChange()">
+          <div class="field-hint">第 1 跳 WireGuard / AmneziaWG 候选数。按 8 个网段 × 4 端口分层保底抽样，推荐 <b>8</b>（覆盖全网段与主力端口 2408/4500）。</div>
+        </div>
+
+        <div class="opt-box">
+          <label class="field-label" for="masqueCount">MASQUE H2/QUIC 各 (0-16)</label>
+          <input id="masqueCount" type="number" min="0" max="16" oninput="onParamChange()">
+          <div class="field-hint">每种 MASQUE 协议生成的候选数（填 4 即 4×QUIC + 4×H2 = 8 个载体节点）。若想彻底停用 MASQUE 可填 <b>0</b>。</div>
+        </div>
+
+        <div class="opt-box full">
+          <label class="field-label" for="probeUrl">默认测速地址 <span class="param-tag">&amp;probe=</span></label>
+          <input id="probeUrl" type="url" placeholder="http://www.gstatic.com/generate_204" oninput="onParamChange()">
+          <div class="field-hint">用于 <code>url-test</code> / <code>fallback</code> 自动测速，<b>切勿填写本 Worker 域名或内网 IP</b>（后端会自动拦截防回环）。默认 <code>http://www.gstatic.com/generate_204</code>。</div>
+        </div>
+
+        <div class="opt-box full">
+          <div class="field-label">功能开关</div>
+          <div class="check-list">
+            <label class="check-row-item"><input id="chainMode" type="checkbox" onchange="onParamChange()"><span><b>启用两跳（WARP → OpenGate）</b> <span class="param-tag">&amp;chain=1|0</span><span class="check-desc">勾选时 OpenVPN 通过 WARP 载体拨号（国内宽带强烈推荐）；取消则直连 OpenVPN（仅适合海外或确认直连畅通的网络）。</span></span></label>
+            <label class="check-row-item"><input id="countryGroups" type="checkbox" onchange="onParamChange()"><span><b>按国家自动建测速分组</b> <span class="param-tag">&amp;country=1|0</span><span class="check-desc">同国家 ≥ 2 个落地节点时自动生成如「🇯🇵 JP 自动」分组，方便按地区锁定出口。</span></span></label>
+            <label class="check-row-item"><input id="adBlock" type="checkbox" onchange="onParamChange()"><span><b>默认开启去广告（可随时切放行）</b> <span class="param-tag">&amp;ads=1|0</span><span class="check-desc">仅 <code>cn</code> 规则下生效，生成「🛡️ 广告拦截」策略组（默认 REJECT，App 误杀时可在客户端一键切 DIRECT）。</span></span></label>
+            <label class="check-row-item"><input id="enableIpv6" type="checkbox" onchange="onParamChange()"><span><b>启用 IPv6 双栈</b> <span class="param-tag">&amp;ipv6=1|0</span><span class="check-desc">若本地宽带 IPv6 不稳定导致部分国内站点卡顿或测速慢，可取消勾选。</span></span></label>
+            <label class="check-row-item"><input id="autoRotate" type="checkbox" onchange="onParamChange()"><span><b>每 6 小时自动轮换 WARP 入口 IP</b><span class="check-desc">勾选时按 6 小时确定性批次换新 WARP IP（配合 ETag/304）；取消则锁定当前批次，直到手动点击「换一批 WARP IP」。</span></span></label>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -2244,19 +2334,77 @@ function buildAdminHtml(adminPath) {
 <script>
 var $ = function(id){ return document.getElementById(id); };
 var tt = null;
+var BASE_SUB = '';
+
+var PRESETS = [
+  { name: '严格兼容版 (concord)', qs: '&compat=strict', desc: '去掉 ip-stack / BBR / arc 等扩展字段，防严格内核告警隔离节点。' },
+  { name: '纯 OpenGate 直连版', qs: '&chain=0', desc: '不经过 WARP 第 1 跳，适合海外网络或确认直连 OpenVPN 畅通时。' },
+  { name: '纯 TCP 稳连日韩 (8个)', qs: '&cc=JP,KR&proto=tcp&max=8', desc: '轻量低延迟，手机端或只需要日韩出口时首选。' },
+  { name: '纯 WG 无混淆版', qs: '&awg=off', desc: '关闭 AmneziaWG 垃圾包，加密强度不变，兼容会拦截垃圾包的老路由器。' },
+  { name: '离线极简规则版', qs: '&rules=minimal', desc: '仅局域网直连，不需要客户端具备 geosite/geoip 数据库文件。' }
+];
+
 function toast(m, k){ var el=$('toast'); el.textContent=m; el.className='show'+(k?' '+k:''); clearTimeout(tt); tt=setTimeout(function(){ el.className=''; },3200); }
 function setBusy(b, on, txt){ if(!b)return; if(on){ b.dataset.o=b.textContent; b.textContent=txt||'处理中...'; b.disabled=true; } else { b.textContent=b.dataset.o||b.textContent; b.disabled=false; } }
 function fmtTime(i){ if(!i)return '未知'; try{ return new Date(i).toLocaleString(); }catch(e){ return i; } }
-function setBadge(el, ok, txt){ el.className='badge '+(ok?'ok':'err'); el.textContent=''; var d=document.createElement('span'); d.className='dot'; el.appendChild(d); el.appendChild(document.createTextNode(txt)); }
+function setBadge(el, kind, txt){
+  el.className='badge ' + (kind === true ? 'ok' : (kind === false ? 'err' : kind));
+  el.textContent=''; var d=document.createElement('span'); d.className='dot'; el.appendChild(d); el.appendChild(document.createTextNode(txt));
+}
 async function api(p, o){
   var opts = o || {}; opts.headers = Object.assign({'content-type':'application/json'}, opts.headers || {});
   var r = await fetch(p, opts); var d = await r.json().catch(function(){ return {}; });
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status)); return d;
 }
+
+function setDirty(dirty){
+  setBadge($('dirtyBadge'), dirty ? 'warn' : 'ok', dirty ? '有未保存修改（点击保存生效）' : '已保存');
+}
+
+function rebuildLinks(){
+  if (!BASE_SUB) return;
+  var cc = $('preferredCcs').value.trim().toUpperCase().replace(/\s+/g, '');
+  var parts = [
+    'chain=' + ($('chainMode').checked ? '1' : '0'),
+    'compat=' + encodeURIComponent($('compatMode').value),
+    'awg=' + encodeURIComponent($('awgMode').value),
+    'proto=' + encodeURIComponent($('protoFilter').value),
+    'rules=' + encodeURIComponent($('rulesMode').value),
+    'max=' + encodeURIComponent(String(Math.max(2, Math.min(32, parseInt($('gateCount').value, 10) || 16)))),
+    'country=' + ($('countryGroups').checked ? '1' : '0'),
+    'ads=' + ($('adBlock').checked ? '1' : '0'),
+    'ipv6=' + ($('enableIpv6').checked ? '1' : '0')
+  ];
+  if (cc) parts.push('cc=' + encodeURIComponent(cc));
+  var pr = $('probeUrl').value.trim();
+  if (pr) parts.push('probe=' + encodeURIComponent(pr));
+  var customUrl = BASE_SUB + '&' + parts.join('&');
+  $('subCustom').value = customUrl;
+  $('openCustomClash').href = 'clash://install-config?url=' + encodeURIComponent(customUrl) + '&name=WarpGate-Custom';
+
+  var pg = $('presetGrid'); pg.textContent = '';
+  PRESETS.forEach(function(item){
+    var url = BASE_SUB + item.qs;
+    var box = document.createElement('div'); box.className = 'preset-card';
+    var hd = document.createElement('div'); hd.className = 'preset-head';
+    var nm = document.createElement('span'); nm.textContent = item.name;
+    var btn = document.createElement('button'); btn.className = 'sec sm'; btn.textContent = '复制';
+    btn.onclick = function(){ copyText(url, item.name + ' 链接已复制'); };
+    hd.appendChild(nm); hd.appendChild(btn);
+    var ds = document.createElement('div'); ds.className = 'preset-desc'; ds.textContent = item.desc;
+    var pm = document.createElement('div'); pm.className = 'preset-param'; pm.textContent = item.qs;
+    box.appendChild(hd); box.appendChild(ds); box.appendChild(pm);
+    pg.appendChild(box);
+  });
+}
+
+function onParamChange(){ setDirty(true); rebuildLinks(); }
+
 function renderWarpCred(bId, mId, c){
   if (c) { setBadge($(bId), true, '已就绪'); $(mId).textContent = 'ID: ' + c.deviceId + '... | IPv4: ' + c.ipv4 + '\\n更新: ' + fmtTime(c.updatedAt); }
   else { setBadge($(bId), false, '未注册'); $(mId).textContent = '可点右上角注册，或在第 7 步直接导入 ZeroWARP 备份'; }
 }
+
 async function loadStatus(){
   try {
     var d = await api('/api/status');
@@ -2283,9 +2431,12 @@ async function loadStatus(){
       u.onclick=function(ev){ ev.preventDefault(); unbanNode(entry); }; c.appendChild(u); bb.appendChild(c);
     });
     $('auditBar').textContent = d.audit ? ('最近拉取：' + fmtTime(d.audit.time) + ' | ' + d.audit.ip + ' | ' + d.audit.ua) : '最近拉取：暂无记录';
-    $('subUrl').value = d.urls.default; $('subMinimal').value = d.urls.minimal;
-    $('openClash').href = 'clash://install-config?url=' + encodeURIComponent(d.urls.default) + '&name=WarpGate';
-    $('openClashMeta').href = 'clashmeta://install-config?url=' + encodeURIComponent(d.urls.default) + '&name=WarpGate';
+
+    BASE_SUB = d.urls.default;
+    $('subUrl').value = BASE_SUB;
+    $('openClash').href = 'clash://install-config?url=' + encodeURIComponent(BASE_SUB) + '&name=WarpGate';
+    $('openClashMeta').href = 'clashmeta://install-config?url=' + encodeURIComponent(BASE_SUB) + '&name=WarpGate';
+
     var s = d.settings || {};
     $('preferredCcs').value = (s.preferredCcs || []).join(',');
     $('compatMode').value = s.compatMode === 'strict' ? 'strict' : 'standard';
@@ -2301,6 +2452,9 @@ async function loadStatus(){
     $('adBlock').checked = s.adBlock !== false;
     $('enableIpv6').checked = s.enableIpv6 !== false;
     $('autoRotate').checked = s.autoRotate !== false;
+    setDirty(false);
+    rebuildLinks();
+
     var em = d.email || {};
     setBadge($('mailBadge'), em.configured, em.configured ? '已启用' : '未配置');
     $('mailMeta').textContent = em.configured ? ('发件: ' + em.from + ' → 收件: ' + em.to + '\\n上次备份: ' + (em.lastBackupAt ? fmtTime(em.lastBackupAt) : '尚未发送')) : '绑定 EMAIL 并设置环境变量 ALERT_FROM / ALERT_TO 后启用';
@@ -2328,7 +2482,11 @@ async function saveSettings(){
       chainMode:$('chainMode').checked, countryGroups:$('countryGroups').checked, adBlock:$('adBlock').checked,
       enableIpv6:$('enableIpv6').checked, autoRotate:$('autoRotate').checked
     })});
-    $('preferredCcs').value=(d.settings.preferredCcs||[]).join(','); $('probeUrl').value=d.settings.probeUrl||''; toast('配置已保存','ok');
+    $('preferredCcs').value=(d.settings.preferredCcs||[]).join(',');
+    $('probeUrl').value=d.settings.probeUrl||'';
+    setDirty(false);
+    rebuildLinks();
+    toast('已保存！主订阅链接现已默认使用当前全部参数','ok');
   }catch(e){ toast(e.message,'err'); }finally{ setBusy(b,false); }
 }
 async function resetToken(){ if(!confirm('重置后旧订阅失效，确定吗？'))return; try{ await api('/api/token/reset',{method:'POST'}); toast('Token 已重置','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); } }
@@ -2358,7 +2516,14 @@ async function importBackup(){
   try{ var d=await api('/api/keys/import',{method:'POST',body:JSON.stringify(JSON.parse(raw))}); toast('导入成功: '+d.imported.join(', '),'ok'); await loadStatus(); }
   catch(e){ toast('导入失败: '+e.message,'err'); }
 }
-async function copyUrl(id){ try{ await navigator.clipboard.writeText($(id).value); toast('已复制','ok'); }catch(e){ $(id).select(); toast('请按 Ctrl/Cmd+C 复制','err'); } }
+async function copyText(text, msg){
+  try{ await navigator.clipboard.writeText(text); toast(msg || '已复制','ok'); }
+  catch(e){ toast('请手动复制：' + text,'err'); }
+}
+async function copyUrl(id){
+  try{ await navigator.clipboard.writeText($(id).value); toast('已复制','ok'); }
+  catch(e){ $(id).select(); toast('请按 Ctrl/Cmd+C 复制','err'); }
+}
 loadStatus();
 </script>
 </body>
