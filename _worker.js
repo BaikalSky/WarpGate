@@ -211,7 +211,15 @@ function parseCsvLine(line) {
   }
   out.push(cur); return out;
 }
-function extractTagBlock(text, tag) { const re = new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>', 'i'); const m = text.match(re); return m ? m[1].replace(/\r\n/g, '\n').trim() : ''; }
+function extractTagBlock(text, tag) {
+  const open = '<' + tag + '>';
+  const close = '</' + tag + '>';
+  const i1 = text.indexOf(open);
+  if (i1 === -1) return '';
+  const i2 = text.indexOf(close, i1 + open.length);
+  if (i2 === -1) return '';
+  return text.slice(i1 + open.length, i2).trim();
+}
 function parseOvpn(ovpnText, fallbackIp) {
   const t = ovpnText.replace(/\r\n/g, '\n'), rm = t.match(/^\s*remote\s+([^\s]+)\s+(\d+)/m);
   const server = rm ? rm[1].trim() : fallbackIp, port = rm ? parseInt(rm[2], 10) : 0;
@@ -754,30 +762,90 @@ async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
   const extra = String(env?.VPNGATE_MIRROR_URL || '').split(/[,\s]+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s));
   const { csv, source } = await fetchCsvWithRetry([VPNGATE_API, ...extra]);
   const prevSeen = {}; for (const pn of (prevPool?.nodes || [])) prevSeen[`${pn.server}:${pn.port}:${pn.proto}`] = Number(pn.seenCount) || 1;
-  const lines = csv.split(/\r?\n/), blobs = {}, blobMemo = new Map(), rawNodes = [], seenEndpoints = new Set();
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim(); if (!line || line.startsWith('*') || line.startsWith('#')) continue;
-    const cols = parseCsvLine(line); if (cols.length < 15) continue;
-    const hostName = cols[0].trim(), ip = cols[1].trim(), score = parseInt(cols[2], 10) || 0, pingMs = parseInt(cols[3], 10);
-    const speedBps = parseInt(cols[4], 10) || 0, rawCc = (cols[6].trim() || 'XX').toUpperCase(), sessions = parseInt(cols[7], 10) || 0, uptimeMs = parseInt(cols[8], 10) || 0, b64 = cols[14].trim();
-    if (!b64 || !ip) continue;
-    let ovpnText = ''; try { ovpnText = new TextDecoder().decode(b64ToBytes(b64)); } catch { continue; }
-    const cfg = parseOvpn(ovpnText, ip); if (!cfg) continue;
-    const server = (cfg.server.toLowerCase().endsWith('.opengw.net') && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) ? ip : cfg.server;
+  // 第一阶段：游标扫描 + 纯明文快速初筛（零 base64 解码、零正则、零内存暴增）
+  const preCandidates = [];
+  const seenIps = new Set();
+  let cursor = 0;
+  let totalParsed = 0;
+  const len = csv.length;
+
+  while (cursor < len) {
+    let nextNewline = csv.indexOf('\n', cursor);
+    if (nextNewline === -1) nextNewline = len;
+    let line = csv.slice(cursor, nextNewline).trim();
+    cursor = nextNewline + 1;
+
+    if (!line || line[0] === '*' || line[0] === '#') continue;
+    totalParsed++;
+
+    // 快速定位最后一个逗号（后面是巨大的 Base64，前面是明文元数据）
+    const lastComma = line.lastIndexOf(',');
+    if (lastComma === -1) continue;
+    const b64 = line.slice(lastComma + 1).trim();
+    if (b64.length < 100) continue;
+
+    const cols = parseCsvLine(line.slice(0, lastComma));
+    if (cols.length < 9) continue;
+
+    const hostName = cols[0].trim();
+    const ip = cols[1].trim();
+    if (!ip || seenIps.has(ip) || isPrivateOrLocalServer(ip)) continue;
+
+    const score = parseInt(cols[2], 10) || 0;
+    const pingMs = parseInt(cols[3], 10);
+    const speedBps = parseInt(cols[4], 10) || 0;
+    const rawCc = (cols[6]?.trim() || 'XX').toUpperCase();
+    const sessions = parseInt(cols[7], 10) || 0;
+    const uptimeMs = parseInt(cols[8], 10) || 0;
+    const speedMbps = Math.round((speedBps / 1000000) * 10) / 10;
+    const uptimeHours = Math.round((uptimeMs / 3600000) * 10) / 10;
+
+    // 极速低质量过滤
+    if (speedMbps < 2 && score < 100000) continue;
+    seenIps.add(ip);
+
+    const preItem = {
+      hostName, ip, score, cc: /^[A-Z]{2}$/.test(rawCc) ? rawCc : 'XX',
+      pingMs: Number.isFinite(pingMs) && pingMs > 0 ? pingMs : 250,
+      speedMbps, sessions, uptimeHours, b64,
+    };
+    preItem.preRank = scoreNode(preItem);
+    preCandidates.push(preItem);
+  }
+
+  if (!preCandidates.length) throw new Error('未能从 VPN Gate 解析出有效候选节点');
+
+  // 按国家和评分初选出 Top 60，避免为无用节点解码 Base64
+  preCandidates.sort((a, b) => (b.preRank || 0) - (a.preRank || 0));
+  const topCandidates = preCandidates.slice(0, 64);
+
+  // 第二阶段：仅对精选出的 Top 候选节点执行 Base64 解码与快速标签提取
+  const blobs = {}, blobMemo = new Map(), rawNodes = [], seenEndpoints = new Set();
+  for (const item of topCandidates) {
+    let ovpnText = '';
+    try { ovpnText = new TextDecoder().decode(b64ToBytes(item.b64)); } catch { continue; }
+    const cfg = parseOvpn(ovpnText, item.ip);
+    if (!cfg) continue;
+
+    const server = (cfg.server.toLowerCase().endsWith('.opengw.net') && /^\d{1,3}(\.\d{1,3}){3}$/.test(item.ip)) ? item.ip : cfg.server;
     if (isPrivateOrLocalServer(server)) continue;
-    const cc = /^[A-Z]{2}$/.test(rawCc) ? rawCc : 'XX', epKey = `${server}:${cfg.port}:${cfg.proto}`;
-    if (seenEndpoints.has(epKey)) continue; seenEndpoints.add(epKey);
+
+    const epKey = `${server}:${cfg.port}:${cfg.proto}`;
+    if (seenEndpoints.has(epKey)) continue;
+    seenEndpoints.add(epKey);
+
     const node = {
-      hostName, server, port: cfg.port, proto: cfg.proto, cc, score,
-      pingMs: Number.isFinite(pingMs) && pingMs > 0 ? pingMs : 250, speedMbps: Math.round((speedBps / 1000000) * 10) / 10,
-      sessions, uptimeHours: Math.round((uptimeMs / 3600000) * 10) / 10, seenCount: (prevSeen[epKey] || 0) + 1,
+      hostName: item.hostName, server, port: cfg.port, proto: cfg.proto, cc: item.cc, score: item.score,
+      pingMs: item.pingMs, speedMbps: item.speedMbps, sessions: item.sessions, uptimeHours: item.uptimeHours,
+      seenCount: (prevSeen[epKey] || 0) + 1,
       cipher: cfg.cipher, auth: cfg.auth, dataCiphers: cfg.dataCiphers, dataCiphersFallback: cfg.dataCiphersFallback, compLzo: cfg.compLzo, keyDirection: cfg.keyDirection,
       caRef: internBlob(blobs, 'ca', sanitizePemText(cfg.ca), blobMemo), certRef: internBlob(blobs, 'ct', sanitizePemText(cfg.cert), blobMemo),
       keyRef: internBlob(blobs, 'ky', sanitizePemText(cfg.key), blobMemo), taRef: internBlob(blobs, 'ta', sanitizePemText(cfg.tlsAuth), blobMemo),
       tcRef: internBlob(blobs, 'tc', sanitizePemText(cfg.tlsCrypt), blobMemo), tcv2Ref: internBlob(blobs, 't2', sanitizePemText(cfg.tlsCryptV2), blobMemo),
     };
     if (isNodeInSet(node, banSet)) continue;
-    node.rank = scoreNode(node); rawNodes.push(node);
+    node.rank = scoreNode(node);
+    rawNodes.push(node);
   }
   if (!rawNodes.length) throw new Error('未能从 VPN Gate 解析出有效未拉黑节点');
   let quality = rawNodes.filter((n) => isNodeInSet(n, pinSet) || (n.speedMbps >= 10 && n.pingMs <= 250 && n.uptimeHours >= 1));
