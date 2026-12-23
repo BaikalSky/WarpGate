@@ -18,7 +18,7 @@
  */
 
 const APP_NAME = 'WarpGate';
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '1.3.0';
 const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
@@ -87,6 +87,29 @@ const DEFAULT_PROBE_URL = 'http://www.gstatic.com/generate_204';
 const DEFAULT_PREF_CCS = ['JP', 'KR', 'US', 'SG', 'TW', 'DE', 'GB', 'CA'];
 const VALID_AWG_MODES = ['balanced', 'strong', 'off'];
 const PRIVATE_V4_CIDRS = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8'];
+
+function ipv4ToInt(host) {
+  const s = String(host || '').indexOf(':') !== -1 ? String(host).split(':')[0] : String(host);
+  const p = s.split('.');
+  if (p.length !== 4) return null;
+  let n = 0;
+  for (let i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(p[i])) return null;
+    const v = parseInt(p[i], 10);
+    if (v > 255) return null;
+    n = ((n << 8) | v) >>> 0;
+  }
+  return n;
+}
+
+const PRIVATE_V4_COMPILED = PRIVATE_V4_CIDRS.map((c) => {
+  const cp = c.split('/');
+  const net = ipv4ToInt(cp[0]);
+  const bits = parseInt(cp[1], 10);
+  const mask = bits === 0 ? 0 : ((~0 << (32 - bits)) >>> 0);
+  return { net: ((net & mask) >>> 0), mask };
+}).filter((x) => x.net !== null);
+
 const WEAK_PASSWORDS = new Set(['12345678', '123456789', '1234567890', 'password', 'password123', 'admin123', 'admin1234', 'qwerty123', 'letmein123', 'changeme']);
 
 const SEC_HEADERS = {
@@ -248,14 +271,13 @@ function internBlob(dict, prefix, value, memo) {
   return id;
 }
 function matchIpv4Cidr(host, cidr) {
-  const ipStr = /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(host) ? host.split(':')[0] : host, parts = ipStr.split('.');
-  if (parts.length !== 4) return false;
-  let ip = 0;
-  for (let i = 0; i < 4; i++) { if (!/^\d{1,3}$/.test(parts[i])) return false; const n = parseInt(parts[i], 10); if (n > 255) return false; ip = ((ip << 8) | n) >>> 0; }
-  const cp = cidr.split('/'); if (cp.length !== 2) return false;
-  const np = cp[0].split('.'), bits = parseInt(cp[1], 10);
-  if (np.length !== 4 || !Number.isFinite(bits) || bits < 0 || bits > 32) return false;
-  let net = 0; for (let j = 0; j < 4; j++) net = ((net << 8) | parseInt(np[j], 10)) >>> 0;
+  const ip = ipv4ToInt(host);
+  if (ip === null) return false;
+  const cp = String(cidr || '').split('/');
+  if (cp.length !== 2) return false;
+  const net = ipv4ToInt(cp[0]);
+  const bits = parseInt(cp[1], 10);
+  if (net === null || !Number.isFinite(bits) || bits < 0 || bits > 32) return false;
   const mask = bits === 0 ? 0 : ((~0 << (32 - bits)) >>> 0);
   return ((ip & mask) >>> 0) === ((net & mask) >>> 0);
 }
@@ -618,7 +640,13 @@ function isPrivateOrLocalServer(server) {
   const s = String(server || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!s || s === 'localhost' || s === '::1') return true;
   if (/^f[cd][0-9a-f]{2}:/i.test(s) || /^fe[89ab][0-9a-f]:/i.test(s)) return true;
-  return PRIVATE_V4_CIDRS.some((c) => matchIpv4Cidr(s, c));
+  const ip = ipv4ToInt(s);
+  if (ip !== null) {
+    for (let i = 0; i < PRIVATE_V4_COMPILED.length; i++) {
+      if (((ip & PRIVATE_V4_COMPILED[i].mask) >>> 0) === PRIVATE_V4_COMPILED[i].net) return true;
+    }
+  }
+  return false;
 }
 function sanitizePemText(pem) {
   return String(pem || '').replace(/[\r\u2028\u2029]+/g, '\n').trim().split('\n').map((l) => l.trim()).filter((l) => l && /^[A-Za-z0-9+/= \-:._#]+$/.test(l)).join('\n');
@@ -1194,8 +1222,15 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   const warpNodes = [];
   if (wgReady && wgCount > 0) {
     const wgSlots = pickStratifiedWgSlots(WG_CIDRS, WG_PORTS_PRIORITY, WG_PORTS_SECONDARY, wgCount, rng);
-    for (const ep of wgSlots) {
-      const awgOpt = awgMode === 'off' ? null : computeAwgParams(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${wg.privateKey}|${ep.host}:${ep.port}|${awgMode}`))), awgMode);
+    const awgOpts = awgMode === 'off'
+      ? []
+      : await Promise.all(wgSlots.map(async (ep) => {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${wg.privateKey}|${ep.host}:${ep.port}|${awgMode}`));
+        return computeAwgParams(new Uint8Array(buf), awgMode);
+      }));
+    for (let i = 0; i < wgSlots.length; i++) {
+      const ep = wgSlots[i];
+      const awgOpt = awgMode === 'off' ? null : awgOpts[i];
       warpNodes.push({ proto: 'awg', name: `WARP-AWG-${ep.host.split('.').slice(-2).join('.')}-${ep.port}`, server: ep.host, port: ep.port, privateKey: wg.privateKey, peerPublicKey: wg.peerPublicKey, ipv4: wg.ipv4, ipv6: wg.ipv6, reserved: Array.isArray(wg.reserved) && wg.reserved.length === 3 ? wg.reserved : [0, 0, 0], awgOpt });
     }
   }
@@ -1294,8 +1329,18 @@ async function recordAuditThrottled(env, request, url) {
 }
 
 function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode, splitMode) {
-  const strictCompat = compatMode === 'strict', usedNames = new Set();
-  const uniq = (raw) => { const base = String(raw || 'node').trim() || 'node'; if (!usedNames.has(base)) { usedNames.add(base); return base; } let i = 2; while (usedNames.has(`${base}-${i}`)) i++; const next = `${base}-${i}`; usedNames.add(next); return next; };
+  const strictCompat = compatMode === 'strict';
+  const nameCounts = new Map(), usedNames = new Set();
+  const uniq = (raw) => {
+    const base = String(raw || 'node').trim() || 'node';
+    if (!usedNames.has(base)) { usedNames.add(base); nameCounts.set(base, 1); return base; }
+    let n = (nameCounts.get(base) || 1) + 1;
+    while (usedNames.has(`${base}-${n}`)) n++;
+    nameCounts.set(base, n);
+    const next = `${base}-${n}`;
+    usedNames.add(next);
+    return next;
+  };
   const proxyLines = [], warpNames = [], hasWarp = warpNodes.length > 0, hasGate = gateNodes.length > 0;
   for (const n of warpNodes) {
     n.name = uniq(n.name); warpNames.push(n.name);
@@ -1387,7 +1432,7 @@ function jsonResp(obj, status = 200, extraHeaders = {}) { return new Response(JS
  * ============================================================================ */
 
 function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
-  const sharedEngineSrc = [fnv1a32, mulberry32, randInt, shuffle, bytesToHex, pickStratifiedWgSlots, pickStratifiedMasqueSlots, computeAwgParams, scoreNode, selectBalancedNodes, parseCsvLine, extractTagBlock, parseOvpn, internBlob, matchIpv4Cidr, buildRuleSet].map((f) => f.toString()).join('\n');
+  const sharedEngineSrc = [fnv1a32, mulberry32, randInt, shuffle, bytesToHex, pickStratifiedWgSlots, pickStratifiedMasqueSlots, computeAwgParams, scoreNode, selectBalancedNodes, parseCsvLine, extractTagBlock, parseOvpn, internBlob, ipv4ToInt, matchIpv4Cidr, buildRuleSet].map((f) => f.toString()).join('\n');
   const publicCfgJson = JSON.stringify({ seed: publicSeed, version: APP_VERSION, stats: publicStats || null, wgCidrs: WG_CIDRS, wgPrio: WG_PORTS_PRIORITY, wgSec: WG_PORTS_SECONDARY, mqIps: MASQUE_IPS, mqPrio: MASQUE_PORTS_PRIORITY, mqSec: MASQUE_PORTS_SECONDARY });
   const defaultHintScript = isCustomAdminPath ? '' : `\n(function(){var c=0,t=null;$('verDot').addEventListener('click',function(){c+=1;clearTimeout(t);t=setTimeout(function(){c=0;},900);if(c>=3)window.location.href='/admin';});document.addEventListener('keydown',function(e){if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='l'){e.preventDefault();window.location.href='/admin';}});})();`;
   return `<!doctype html>
