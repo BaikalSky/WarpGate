@@ -18,7 +18,7 @@
  */
 
 const APP_NAME = 'WarpGate';
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
@@ -251,11 +251,22 @@ function matchIpv4Cidr(host, cidr) {
   const mask = bits === 0 ? 0 : ((~0 << (32 - bits)) >>> 0);
   return ((ip & mask) >>> 0) === ((net & mask) >>> 0);
 }
-function buildRuleSet(rulesMode, adBlock) {
+function buildRuleSet(rulesMode, adBlock, splitMode) {
   const lan = ['IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve', 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve', 'IP-CIDR,169.254.0.0/16,DIRECT,no-resolve', 'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve', 'IP-CIDR6,::1/128,DIRECT,no-resolve', 'IP-CIDR6,fc00::/7,DIRECT,no-resolve', 'IP-CIDR6,fe80::/10,DIRECT,no-resolve'];
   if (rulesMode === 'minimal') return lan.concat(['MATCH,🚀 节点选择']);
   const out = ['GEOSITE,private,DIRECT'].concat(lan);
   if (adBlock) out.push('GEOSITE,category-ads-all,🛡️ 广告拦截');
+  if (splitMode) {
+    out.push(
+      'GEOSITE,openai,🚀 节点选择',
+      'GEOSITE,category-ai-!cn,🚀 节点选择',
+      'GEOSITE,youtube,⚡ 高速直出',
+      'GEOSITE,github,⚡ 高速直出',
+      'GEOSITE,onedrive,⚡ 高速直出',
+      'GEOSITE,steam,⚡ 高速直出',
+      'GEOSITE,spotify,⚡ 高速直出'
+    );
+  }
   out.push('GEOSITE,geolocation-!cn,🚀 节点选择', 'GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,🚀 节点选择');
   return out;
 }
@@ -1042,6 +1053,7 @@ function sanitizeSettings(body, selfHost) {
     countryGroups: body?.countryGroups !== false && body?.countryGroups !== '0',
     rulesMode: body?.rulesMode === 'minimal' ? 'minimal' : 'cn',
     adBlock: body?.adBlock !== false && body?.adBlock !== '0',
+    splitMode: body?.splitMode !== false && body?.splitMode !== '0',
     enableIpv6: body?.enableIpv6 !== false && body?.enableIpv6 !== '0',
     probeUrl: sanitizeProbeUrl(String(body?.probeUrl || '').trim(), selfHost || ''),
   };
@@ -1100,6 +1112,7 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   const rulesParam = url.searchParams.get('rules'), rulesMode = rulesParam ? (rulesParam.toLowerCase() === 'minimal' ? 'minimal' : 'cn') : settings.rulesMode;
   const compatParam = (url.searchParams.get('compat') || '').toLowerCase(), compatMode = (compatParam === 'strict' || compatParam === 'standard') ? compatParam : settings.compatMode;
   const adsParam = url.searchParams.get('ads'), adBlock = adsParam !== null ? adsParam !== '0' : settings.adBlock;
+  const splitParam = url.searchParams.get('split'), splitMode = splitParam !== null ? splitParam !== '0' : settings.splitMode;
   const ipv6Param = url.searchParams.get('ipv6'), enableIpv6 = ipv6Param !== null ? ipv6Param !== '0' : settings.enableIpv6;
   const cgParam = url.searchParams.get('country'), countryGroups = cgParam !== null ? cgParam !== '0' : settings.countryGroups;
   const probeParam = url.searchParams.get('probe'), probeUrl = probeParam ? sanitizeProbeUrl(probeParam, url.hostname) : settings.probeUrl;
@@ -1145,15 +1158,15 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   if (strictCc) { const ccSet = new Set(preferredCcs), narrowed = sourceNodes.filter((n) => ccSet.has(n.cc)); if (narrowed.length) sourceNodes = narrowed; }
   const gateNodes = applyPinsFirst(sourceNodes, pinSet, gateCount, preferredCcs, protoFilter);
 
-  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes };
+  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, splitMode, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes };
 }
 
 async function handleSubPreview(env, url) {
   const plan = await buildSubscriptionPlan(env, url, { allowFetch: false });
-  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode);
+  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode, plan.splitMode);
   return jsonResp({
     ok: true,
-    summary: { degraded: plan.gateNodes.length === 0, chainMode: plan.chainMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
+    summary: { degraded: plan.gateNodes.length === 0, chainMode: plan.chainMode, splitMode: plan.splitMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
     warpNodes: plan.warpNodes.map((n) => ({ name: n.name, proto: n.proto, server: n.server, port: n.port })),
     gateNodes: plan.gateNodes.map((n) => ({ cc: n.cc, proto: n.proto, server: n.server, port: n.port, speedMbps: n.speedMbps, pingMs: n.pingMs, pinned: isNodeInSet(n, plan.pinSet) })),
   });
@@ -1178,7 +1191,7 @@ async function handleSub(request, env, url, ctx) {
 
   let etag = null;
   if (!plan.forceRefresh) {
-    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgVer, plan.mqVer, plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.countryGroups ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.bans.join(','), plan.pins.join(',')].join('|');
+    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgVer, plan.mqVer, plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.splitMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.countryGroups ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.bans.join(','), plan.pins.join(',')].join('|');
     const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(etagInput));
     etag = `"wgate-${bytesToHex(new Uint8Array(hashBuf).slice(0, 12))}"`;
   }
@@ -1195,7 +1208,7 @@ async function handleSub(request, env, url, ctx) {
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers: subHeaders });
 
   ctx.waitUntil(recordAuditThrottled(env, request, url));
-  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode);
+  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode, plan.splitMode);
   return new Response(built.yaml, { headers: subHeaders });
 }
 
@@ -1212,7 +1225,7 @@ async function recordAuditThrottled(env, request, url) {
   } catch (e) { console.error('[WarpGate audit]', e?.message || e); }
 }
 
-function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode) {
+function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode, splitMode) {
   const strictCompat = compatMode === 'strict', usedNames = new Set();
   const uniq = (raw) => { const base = String(raw || 'node').trim() || 'node'; if (!usedNames.has(base)) { usedNames.add(base); return base; } let i = 2; while (usedNames.has(`${base}-${i}`)) i++; const next = `${base}-${i}`; usedNames.add(next); return next; };
   const proxyLines = [], warpNames = [], hasWarp = warpNodes.length > 0, hasGate = gateNodes.length > 0;
@@ -1241,7 +1254,7 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
     if (n.compLzo) proxyLines.push(`    comp-lzo: ${yq(n.compLzo)}`);
     proxyLines.push(`    handshake-timeout: 12`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`, ...(chainMode && hasWarp ? [`    dialer-proxy: "🛟 WARP载体"`] : []), ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
   }
-  const useCnRules = rulesMode !== 'minimal', useAdBlock = useCnRules && adBlock;
+  const useCnRules = rulesMode !== 'minimal', useAdBlock = useCnRules && adBlock, useSplit = useCnRules && Boolean(splitMode) && hasWarp && hasGate;
   const ccGroupNames = [], ccGroupYaml = [];
   if (countryGroups && hasGate) {
     for (const cc of Object.keys(byCc)) {
@@ -1253,7 +1266,7 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
   const mainGroupItems = hasGate
     ? ['⚡ 全部落地自动', ...ccGroupNames, ...(hasWarp ? ['🛟 仅用WARP高速直出'] : []), '🛟 落地故障转移', ...gateNames]
     : ['🛟 仅用WARP高速直出', '🛟 WARP载体', ...warpNames];
-  const groupNames = ['🚀 节点选择', ...(hasGate ? ['⚡ 全部落地自动', ...ccGroupNames, '🛟 落地故障转移'] : []), ...(hasWarp ? ['🛟 WARP载体', '🛟 仅用WARP高速直出'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
+  const groupNames = ['🚀 节点选择', ...(hasGate ? ['⚡ 全部落地自动', ...ccGroupNames, '🛟 落地故障转移'] : []), ...(hasWarp ? ['🛟 WARP载体', '🛟 仅用WARP高速直出'] : []), ...(useSplit ? ['⚡ 高速直出'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
   const groups = [`  - name: "🚀 节点选择"`, `    type: select`, `    proxies:`, ...mainGroupItems.map((x) => `      - ${yq(x)}`)];
   if (hasGate) {
     groups.push(
@@ -1263,8 +1276,9 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
     );
   }
   if (hasWarp) groups.push(`  - name: "🛟 WARP载体"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 4500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`), `  - name: "🛟 仅用WARP高速直出"`, `    type: select`, `    proxies:`, `      - "🛟 WARP载体"`, ...warpNames.map((x) => `      - ${yq(x)}`));
+  if (useSplit) groups.push(`  - name: "⚡ 高速直出"`, `    type: select`, `    proxies:`, `      - "🛟 仅用WARP高速直出"`, `      - "🚀 节点选择"`);
   if (useAdBlock) groups.push(`  - name: "🛡️ 广告拦截"`, `    type: select`, `    proxies:`, `      - REJECT`, `      - DIRECT`);
-  const rawRules = buildRuleSet(rulesMode, useAdBlock), rules = rawRules.map((line) => `  - ${line}`);
+  const rawRules = buildRuleSet(rulesMode, useAdBlock, useSplit), rules = rawRules.map((line) => `  - ${line}`);
   const dnsPolicy = useCnRules ? [`  nameserver-policy:`, `    "geosite:private,cn":`, `      - https://223.5.5.5/dns-query`, `      - https://doh.pub/dns-query`] : [];
   const yaml = [
     `mixed-port: 7890`, `allow-lan: false`, `mode: rule`, `log-level: warning`, `ipv6: ${enableIpv6}`,
@@ -1627,6 +1641,7 @@ function buildAdminHtml(adminPath) {
         <div class="opt-box full"><label class="field-label" for="probeUrl">默认测速地址 <span class="param-tag">&amp;probe=</span></label><input id="probeUrl" type="url" placeholder="http://www.gstatic.com/generate_204" oninput="onParamChange()"><div class="field-hint">切勿填本 Worker 域名或内网 IP（后端自动拦截防回环）。</div></div>
         <div class="opt-box full"><div class="check-list">
           <label class="check-row-item"><input id="chainMode" type="checkbox" onchange="onParamChange()"><span><b>启用两跳（WARP → OpenGate）</b> <span class="param-tag">&amp;chain=1|0</span><span class="check-desc">国内宽带强烈推荐勾选；取消则直连 OpenVPN。</span></span></label>
+          <label class="check-row-item"><input id="splitMode" type="checkbox" onchange="onParamChange()"><span><b>双轨智能分流（YouTube / GitHub 等走 WARP 满速）</b> <span class="param-tag">&amp;split=1|0</span><span class="check-desc">仅 <code>cn</code> 规则生效：大流量开发/视频走「⚡ 高速直出」(WARP)，AI 与其余外网走两跳 OpenGate，零手动维护规则。</span></span></label>
           <label class="check-row-item"><input id="countryGroups" type="checkbox" onchange="onParamChange()"><span><b>按国家自动建测速分组</b> <span class="param-tag">&amp;country=1|0</span><span class="check-desc">同国家 ≥ 2 个节点时自动生成独立国家组。</span></span></label>
           <label class="check-row-item"><input id="adBlock" type="checkbox" onchange="onParamChange()"><span><b>默认开启去广告</b> <span class="param-tag">&amp;ads=1|0</span><span class="check-desc">生成「🛡️ 广告拦截」策略组（默认 REJECT，误杀一键切 DIRECT）。</span></span></label>
           <label class="check-row-item"><input id="enableIpv6" type="checkbox" onchange="onParamChange()"><span><b>启用 IPv6 双栈</b> <span class="param-tag">&amp;ipv6=1|0</span><span class="check-desc">宽带 IPv6 不稳时可取消勾选。</span></span></label>
@@ -1673,7 +1688,7 @@ async function api(p, o){ var opts=o||{}; opts.headers=Object.assign({'content-t
 function setDirty(dirty){ setBadge($('dirtyBadge'), dirty ? 'warn' : 'ok', dirty ? '有未保存修改' : '已保存'); }
 function currentQueryParams(){
   var wgc = Math.max(0, Math.min(24, parseInt($('wgCount').value, 10) || 0)), mqc = Math.max(0, Math.min(16, parseInt($('masqueCount').value, 10) || 0));
-  var parts = ['chain='+($('chainMode').checked?'1':'0'), 'compat='+encodeURIComponent($('compatMode').value), 'awg='+encodeURIComponent($('awgMode').value), 'proto='+encodeURIComponent($('protoFilter').value), 'rules='+encodeURIComponent($('rulesMode').value), 'max='+encodeURIComponent(String(Math.max(2,Math.min(32,parseInt($('gateCount').value,10)||16)))), 'wgc='+wgc, 'mqc='+mqc, 'country='+($('countryGroups').checked?'1':'0'), 'ads='+($('adBlock').checked?'1':'0'), 'ipv6='+($('enableIpv6').checked?'1':'0')];
+  var parts = ['chain='+($('chainMode').checked?'1':'0'), 'compat='+encodeURIComponent($('compatMode').value), 'awg='+encodeURIComponent($('awgMode').value), 'proto='+encodeURIComponent($('protoFilter').value), 'rules='+encodeURIComponent($('rulesMode').value), 'max='+encodeURIComponent(String(Math.max(2,Math.min(32,parseInt($('gateCount').value,10)||16)))), 'wgc='+wgc, 'mqc='+mqc, 'country='+($('countryGroups').checked?'1':'0'), 'split='+($('splitMode').checked?'1':'0'), 'ads='+($('adBlock').checked?'1':'0'), 'ipv6='+($('enableIpv6').checked?'1':'0')];
   var cc = $('preferredCcs').value.trim().toUpperCase().replace(/\s+/g, ''); if (cc) parts.push('cc=' + encodeURIComponent(cc));
   var pr = $('probeUrl').value.trim(); if (pr) parts.push('probe=' + encodeURIComponent(pr));
   return parts.join('&');
@@ -1772,6 +1787,7 @@ async function loadStatus(){
     $('chainMode').checked = s.chainMode !== false;
     $('countryGroups').checked = s.countryGroups !== false;
     $('adBlock').checked = s.adBlock !== false;
+    $('splitMode').checked = s.splitMode !== false;
     $('enableIpv6').checked = s.enableIpv6 !== false;
     $('autoRotate').checked = s.autoRotate !== false;
     setDirty(false); rebuildLinks();
@@ -1810,7 +1826,7 @@ async function saveSettings(){
     var d=await api('/api/settings',{method:'POST',body:JSON.stringify({
       preferredCcs:$('preferredCcs').value, compatMode:$('compatMode').value, awgMode:$('awgMode').value, protoFilter:$('protoFilter').value, rulesMode:$('rulesMode').value,
       wgCount:$('wgCount').value, masqueCount:$('masqueCount').value, gateCount:$('gateCount').value, probeUrl:$('probeUrl').value.trim(),
-      chainMode:$('chainMode').checked, countryGroups:$('countryGroups').checked, adBlock:$('adBlock').checked, enableIpv6:$('enableIpv6').checked, autoRotate:$('autoRotate').checked
+      chainMode:$('chainMode').checked, splitMode:$('splitMode').checked, countryGroups:$('countryGroups').checked, adBlock:$('adBlock').checked, enableIpv6:$('enableIpv6').checked, autoRotate:$('autoRotate').checked
     })});
     $('preferredCcs').value=(d.settings.preferredCcs||[]).join(','); $('wgCount').value=d.settings.wgCount; $('masqueCount').value=d.settings.masqueCount; $('probeUrl').value=d.settings.probeUrl||'';
     setDirty(false); rebuildLinks(); toast('已保存为默认主链接配置','ok');
