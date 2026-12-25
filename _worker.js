@@ -607,15 +607,26 @@ async function cfRegPost(bodyObj, env) {
     const clean = u.replace(/\/+$/, ''), m = clean.match(/^(https?:\/\/[^/]+)(?:\/(v0[ai]\w+))?/i);
     return m ? { base: m[1], ver: m[2] || 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' } : null;
   }).filter(Boolean);
-  const order = [...extra, ...REG_ENDPOINTS]; let lastErr = '';
+  const order = [...extra, ...REG_ENDPOINTS];
+  const rateLimitedBases = new Map();
+  let lastErr = '';
   for (const ep of order) {
+    if ((rateLimitedBases.get(ep.base) || 0) >= 2) continue;
     try {
       const headers = { 'User-Agent': ep.ua, 'Content-Type': 'application/json; charset=UTF-8' };
       if (ep.clientVer) headers['CF-Client-Version'] = ep.clientVer;
       const res = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg`, { method: 'POST', headers, body: JSON.stringify(bodyObj) });
       if (!res.ok) {
-        lastErr = `${ep.ver} HTTP ${res.status}`;
+        if (res.status === 429) {
+          rateLimitedBases.set(ep.base, (rateLimitedBases.get(ep.base) || 0) + 1);
+          lastErr = `[429 限流] ${ep.ver} HTTP 429`;
+        } else if (res.status >= 500) {
+          lastErr = `[5xx 上游异常] ${ep.ver} HTTP ${res.status}`;
+        } else {
+          lastErr = `[HTTP 错误] ${ep.ver} HTTP ${res.status}`;
+        }
         if (res.status === 429 || res.status >= 500) {
+          if ((rateLimitedBases.get(ep.base) || 0) >= 2) continue;
           const ra = parseInt(res.headers.get('Retry-After') || '0', 10);
           await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(2000, ra * 1000) : 350));
         }
@@ -623,8 +634,11 @@ async function cfRegPost(bodyObj, env) {
       }
       const data = await res.json(), obj = data.result || data;
       if (obj?.id && obj?.token) return { obj, ep };
-      lastErr = `${ep.ver} invalid response`;
-    } catch (e) { lastErr = `${ep.ver} ${e.message}`; }
+      lastErr = `[协议异常] ${ep.ver} invalid response`;
+    } catch (e) {
+      const msg = String(e?.message || e);
+      lastErr = `${e?.name === 'AbortError' || /abort|timeout/i.test(msg) ? '[超时]' : '[网络异常]'} ${ep.ver} ${msg}`;
+    }
   }
   throw new Error(`WARP 注册失败（或可导入 ZeroWARP JSON）：${lastErr}`);
 }
@@ -647,7 +661,10 @@ async function registerMasque(env) {
   for (let i = 0; i < 2; i++) {
     patchRes = await fetchWithTimeout(`${ep.base}/${ep.ver}/reg/${obj.id}`, { method: 'PATCH', headers: patchHeaders, body: JSON.stringify({ key: ec.publicKey, key_type: 'secp256r1', tunnel_type: 'masque' }) });
     if (patchRes.ok || (patchRes.status !== 429 && patchRes.status < 500)) break;
-    if (i === 0) await new Promise((r) => setTimeout(r, 400));
+    if (i === 0) {
+      const ra = parseInt(patchRes?.headers?.get('Retry-After') || '0', 10);
+      await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(2000, ra * 1000) : 400));
+    }
   }
   if (!patchRes || !patchRes.ok) throw new Error(`MASQUE 升级失败 HTTP ${patchRes ? patchRes.status : 'unknown'}`);
   const patchJson = await patchRes.json(), resObj = patchJson.result || patchJson, peer = resObj?.config?.peers?.[0] || {}, addrs = resObj?.config?.interface?.addresses || {};
@@ -788,7 +805,7 @@ async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
       writer.releaseLock();
       const reader = socket.readable.getReader();
       let acc = new Uint8Array(0);
-      for (let k = 0; k < 3 && acc.length < 3; k++) {
+      for (let k = 0; k < 6 && acc.length < 3; k++) {
         const { value, done } = await Promise.race([reader.read(), timeoutP]);
         if (done || !value) break;
         const merged = new Uint8Array(acc.length + value.length);
@@ -992,7 +1009,13 @@ async function fetchAndSelectCsvCandidates(sources, banSet, pinSet) {
         if (!validHeader) throw new Error('非有效 CSV');
         topCandidates.sort((a, b) => (b.pinned - a.pinned) || ((b.preRank || 0) - (a.preRank || 0)));
         return { topCandidates, totalParsed, source: src };
-      } catch (e) { lastErr = `${src} (#${attempt + 1}): ${e.message}`; if (attempt === 0) await new Promise((r) => setTimeout(r, 1200)); }
+      } catch (e) {
+        const msg = String(e?.message || e);
+        lastErr = `${src} (#${attempt + 1}): ${msg}`;
+        const nonRetryable = /^HTTP 4(?!29)\d\d/.test(msg) || msg.includes('超出 8MB 上限') || msg.includes('非有效 CSV');
+        if (nonRetryable || attempt > 0) break;
+        await new Promise((r) => setTimeout(r, 1200));
+      }
     }
   }
   throw new Error(`VPN Gate 上游不可用：${lastErr}`);
