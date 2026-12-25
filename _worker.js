@@ -1241,10 +1241,11 @@ async function verifySession(request, env, ctx) {
 async function hmacSign(message, secret) { const enc = new TextEncoder(), key = await crypto.subtle.importKey('raw', enc.encode(String(secret)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(message)))); }
 
 async function handleStatus(env, url, adminPath) {
-  const [wg, masque, pool, settings, subToken, audit, lastBackup, lastRefresh, bans, pins] = await Promise.all([
+  const [wg, masque, pool, settings, subToken, audit, lastBackup, lastRefresh, weekly, bans, pins] = await Promise.all([
     env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'),
     getSettings(env, url.hostname), getOrCreateSubToken(env), env.KV.get(KV_KEYS.AUDIT, 'json'),
     env.KV.get(KV_KEYS.LAST_BACKUP_MAIL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json'),
+    env.KV.get(KV_KEYS.WEEKLY, 'json'),
     getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
   ]);
   const banSet = new Set(bans), pinSet = new Set(pins), baseSub = `${url.origin}/sub?token=${subToken}`;
@@ -1256,7 +1257,7 @@ async function handleStatus(env, url, adminPath) {
     wg: isValidWgCred(wg) ? { deviceId: String(wg.deviceId || '').slice(0, 8), ipv4: wg.ipv4, updatedAt: wg.updatedAt } : null,
     masque: isValidMasqueCred(masque) ? { deviceId: String(masque.deviceId || '').slice(0, 8), ipv4: masque.ipv4, updatedAt: masque.updatedAt } : null,
     pool: pool ? { source: pool.source || 'vpngate', count: rawNodes.length, totalParsed: pool.totalParsed || rawNodes.length, tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, countries: pool.countries || [], blobCount: Object.keys(pool.blobs || {}).length, updatedAt: pool.updatedAt || null, lastRefresh: lastRefresh || null, preview: applyPinsFirst(rawNodes, pinSet, 8, settings.preferredCcs, settings.protoFilter).map(mapRow), allNodes } : null,
-    bans, pins, settings, audit: audit || null, lastRefresh: lastRefresh || null,
+    bans, pins, settings, audit: audit || null, lastRefresh: lastRefresh || null, weekly: weekly || null,
     email: { configured: isEmailConfigured(env), from: env.ALERT_FROM ? maskEmail(env.ALERT_FROM) : '', to: env.ALERT_TO ? maskEmail(env.ALERT_TO) : '', lastBackupAt: lastBackup?.time || null },
     subToken, urls: { default: baseSub, directWarp: `${baseSub}&chain=0`, minimal: `${baseSub}&rules=minimal` },
   });
@@ -1893,6 +1894,13 @@ function buildAdminHtml(adminPath) {
       <div id="pinBox" class="chips" style="margin-top:8px"></div>
       <div id="banBox" class="chips" style="margin-top:6px"></div>
       <div id="nodeTableWrap" class="tbl-wrap hide">
+        <div class="row" style="padding:8px 10px;border-bottom:1px solid var(--line);background:rgba(14,22,41,0.55)">
+          <input id="tblFilterCc" type="text" placeholder="筛选国家或地址 (如 JP)" style="width:180px;padding:6px 10px;font-size:12px" oninput="applyNodeFilter()">
+          <select id="tblFilterProto" style="width:110px;padding:6px 8px;font-size:12px" onchange="applyNodeFilter()"><option value="all">全部协议</option><option value="tcp">仅 TCP</option><option value="udp">仅 UDP</option></select>
+          <select id="tblFilterState" style="width:110px;padding:6px 8px;font-size:12px" onchange="applyNodeFilter()"><option value="all">全部状态</option><option value="pinned">仅置顶</option><option value="alive">仅握手存活</option></select>
+          <select id="tblSort" style="width:130px;padding:6px 8px;font-size:12px" onchange="applyNodeFilter()"><option value="rank">按综合分</option><option value="speed">按带宽</option><option value="ping">按 Ping</option><option value="rtt">按握手 RTT</option></select>
+          <span id="tblCountMeta" class="field-hint" style="margin:0 0 0 auto"></span>
+        </div>
         <table>
           <thead><tr><th>国家</th><th>地址:端口</th><th>协议</th><th>带宽</th><th>Ping</th><th>握手RTT</th><th>时长</th><th>存活轮</th><th>综合分</th><th>操作</th></tr></thead>
           <tbody id="nodeTableBody"></tbody>
@@ -1928,7 +1936,7 @@ function buildAdminHtml(adminPath) {
     <section class="card">
       <div class="card-head">
         <div class="card-title">4. 默认订阅参数 <span id="dirtyBadge" class="badge ok"><span class="dot"></span>已保存</span></div>
-        <button id="btnSave" onclick="saveSettings()">保存配置</button>
+        <div class="row"><button type="button" class="sec" onclick="resetDefaultSettings()">重置为默认</button><button id="btnSave" onclick="saveSettings()">保存配置</button></div>
       </div>
       <div class="opt-grid">
         <div class="opt-box"><label class="field-label" for="preferredCcs">优先落地国家 <span class="param-tag">&amp;cc=</span></label><input id="preferredCcs" type="text" placeholder="JP,KR,US,SG,TW,DE,GB,CA" oninput="onParamChange()"><div class="field-hint">后台保存为<b>优先顺序</b>；URL 传 <code>&amp;cc=JP,KR</code> 时为<b>严格筛选</b>。</div></div>
@@ -1959,11 +1967,12 @@ function buildAdminHtml(adminPath) {
     <section class="card">
       <div class="card-head"><div class="card-title">6. 邮件告警与健康周报灾备 <span id="mailBadge" class="badge"><span class="dot"></span>未配置</span></div><div class="row"><button id="btnTestMail" class="sec" onclick="testMail()">测试邮件</button><button id="btnMailBackup" class="sec" onclick="mailBackup()">立即发送周报备份</button></div></div>
       <div id="mailMeta" class="stat-meta">绑定 EMAIL 并设置环境变量 ALERT_FROM / ALERT_TO 后启用</div>
+      <div id="weeklyBox" class="chips" style="margin-top:8px"></div>
       <div class="chips"><span class="chip">每 7 天自动发送：运行周报 + 完整 JSON 备份附件</span><span class="chip">入站指令：status / refresh / rotate / backup</span></div>
     </section>
 
     <section class="card">
-      <div class="card-head"><div class="card-title">7. 备份 / 迁移导入（兼容 ZeroWARP / ZeroGate / WarpGate v1–v3）</div><div class="row"><button class="sec" onclick="exportBackup()">读取</button><button class="sec" onclick="downloadBackup()">下载 JSON</button><button class="sec" onclick="importBackup()">导入覆盖</button></div></div>
+      <div class="card-head"><div class="card-title">7. 备份 / 迁移导入（兼容 ZeroWARP / ZeroGate / WarpGate v1–v3）</div><div class="row"><input id="backupFile" type="file" accept=".json,application/json" class="hide" onchange="loadBackupFile(this)"><button class="sec" onclick="$('backupFile').click()">选择 JSON 文件</button><button class="sec" onclick="exportBackup()">读取</button><button class="sec" onclick="downloadBackup()">下载 JSON</button><button class="sec" onclick="importBackup()">导入覆盖</button></div></div>
       <textarea id="backupJson" placeholder="包含 WARP 凭证、设置、Token、黑名单与置顶列表"></textarea>
     </section>
 
@@ -1978,6 +1987,8 @@ var PRESETS = [
   { name: '严格兼容版 (concord)', qs: '&compat=strict', desc: '去掉 ip-stack / BBR / arc 等扩展字段，防严格内核告警隔离。' },
   { name: '纯 OpenGate 直连版', qs: '&chain=0', desc: '不经 WARP 第 1 跳，适合海外或直连 OpenVPN 畅通网络。' },
   { name: '纯 MASQUE 载体版', qs: '&wgc=0&mqc=4', desc: '彻底停用 WireGuard/AWG，仅用 MASQUE (QUIC + H2)。' },
+  { name: '纯 AWG 载体版', qs: '&mqc=0', desc: '停用 MASQUE，仅用 WireGuard / AmneziaWG 载体。' },
+  { name: '双轨分流严选 TCP 版', qs: '&split=1&proto=tcp', desc: '大流量走 WARP 直出，两跳仅选 TCP 稳连落地。' },
   { name: '纯 TCP 稳连日韩 (8个)', qs: '&cc=JP,KR&proto=tcp&max=8', desc: '轻量低延迟，手机端或日韩出口首选。' },
   { name: '离线极简规则版', qs: '&rules=minimal', desc: '免 geosite/geoip 数据库文件，开箱即用。' }
 ];
@@ -2017,7 +2028,57 @@ function onParamChange(){
   if (w === 0 && m === 0) toast('提示：WG 与 MASQUE 不能同时为 0，保存时将自动恢复 WG=8', 'err');
   setDirty(true); rebuildLinks();
 }
-function toggleNodeTable(){ var w=$('nodeTableWrap'),hidden=w.classList.contains('hide'); w.classList.toggle('hide',!hidden); $('btnToggleTable').textContent=hidden?'收起节点表':('展开全部 '+ALL_NODES.length+' 节点'); }
+function toggleNodeTable(){ var w=$('nodeTableWrap'),hidden=w.classList.contains('hide'); w.classList.toggle('hide',!hidden); $('btnToggleTable').textContent=hidden?'收起节点表':('展开全部 '+ALL_NODES.length+' 节点'); if(hidden) applyNodeFilter(); }
+function applyNodeFilter(){
+  var kw = ($('tblFilterCc').value || '').trim().toLowerCase();
+  var pf = $('tblFilterProto').value || 'all';
+  var sf = $('tblFilterState').value || 'all';
+  var sortBy = $('tblSort').value || 'rank';
+  var list = ALL_NODES.filter(function(n){
+    if (pf !== 'all' && n.proto !== pf) return false;
+    if (sf === 'pinned' && !n.pinned) return false;
+    if (sf === 'alive' && n.tcpOk !== true) return false;
+    if (kw && (String(n.cc||'').toLowerCase().indexOf(kw)===-1 && (n.server+':'+n.port).toLowerCase().indexOf(kw)===-1)) return false;
+    return true;
+  });
+  list.sort(function(a, b){
+    if (b.pinned !== a.pinned) return b.pinned - a.pinned;
+    if (sortBy === 'speed') return (Number(b.speedMbps)||0) - (Number(a.speedMbps)||0);
+    if (sortBy === 'ping') return (Number(a.pingMs)||9999) - (Number(b.pingMs)||9999);
+    if (sortBy === 'rtt') return (a.tcpOk===true?Number(a.tcpRttMs)||9999:99999) - (b.tcpOk===true?Number(b.tcpRttMs)||9999:99999);
+    return (Number(b.rank)||0) - (Number(a.rank)||0);
+  });
+  $('tblCountMeta').textContent = '显示 ' + list.length + ' / ' + ALL_NODES.length + ' 个';
+  renderNodeTable(list);
+}
+function resetDefaultSettings(){
+  $('preferredCcs').value = 'JP,KR,US,SG,TW,DE,GB,CA';
+  $('compatMode').value = 'standard';
+  $('awgMode').value = 'balanced';
+  $('protoFilter').value = 'all';
+  $('rulesMode').value = 'cn';
+  $('wgCount').value = 8;
+  $('masqueCount').value = 4;
+  $('gateCount').value = 16;
+  $('probeUrl').value = 'http://www.gstatic.com/generate_204';
+  $('chainMode').checked = true;
+  $('splitMode').checked = true;
+  $('countryGroups').checked = true;
+  $('adBlock').checked = true;
+  $('enableIpv6').checked = true;
+  $('autoRotate').checked = true;
+  setDirty(true); rebuildLinks();
+  toast('已填回推荐默认值（点击“保存配置”生效）', 'ok');
+}
+function loadBackupFile(input){
+  var file = input && input.files && input.files[0];
+  if (!file) return;
+  if (file.size > 524288) { toast('文件过大（超过 512KB）', 'err'); input.value = ''; return; }
+  var reader = new FileReader();
+  reader.onload = function(){ $('backupJson').value = String(reader.result || ''); toast('已加载文件：' + file.name + '，确认后点「导入覆盖」', 'ok'); input.value = ''; };
+  reader.onerror = function(){ toast('读取文件失败', 'err'); input.value = ''; };
+  reader.readAsText(file);
+}
 function renderNodeTable(nodes){
   var tb = $('nodeTableBody'); tb.textContent = '';
   nodes.forEach(function(n){
@@ -2043,11 +2104,11 @@ async function loadStatus(){
     renderWarpCred('wgBadge', 'wgMeta', d.wg); renderWarpCred('mqBadge', 'mqMeta', d.masque);
     ALL_NODES = (d.pool && Array.isArray(d.pool.allNodes)) ? d.pool.allNodes : [];
     $('btnToggleTable').textContent = $('nodeTableWrap').classList.contains('hide') ? ('展开全部 ' + ALL_NODES.length + ' 节点') : '收起节点表';
+    var lr = (d.pool && d.pool.lastRefresh) || d.lastRefresh;
+    var lrTxt = lr ? ('\\n最近刷新: ' + (lr.ok ? '成功' : ('失败[' + lr.stage + ': ' + (lr.error || '') + ']')) + ' · 耗时 ' + lr.durationMs + 'ms (' + fmtTime(lr.time) + ')') : '';
     if (d.pool && d.pool.count > 0) {
       setBadge($('poolBadge'), true, d.pool.count + ' 个节点');
       var tcpTxt = d.pool.tcpProbed ? (' | 握手存活 ' + d.pool.tcpAlive + '/' + d.pool.tcpProbed) : '';
-      var lr = d.pool.lastRefresh || d.lastRefresh;
-      var lrTxt = lr ? ('\\n最近刷新: ' + (lr.ok ? '成功' : ('失败[' + lr.stage + ': ' + (lr.error || '') + ']')) + ' · 耗时 ' + lr.durationMs + 'ms (' + fmtTime(lr.time) + ')') : '';
       $('poolMeta').textContent = '来源: ' + d.pool.source + ' | 解析: ' + d.pool.totalParsed + ' | 缓存: ' + d.pool.count + tcpTxt + ' | 国家: ' + (d.pool.countries || []).join(', ') + '\\n去重证书: ' + d.pool.blobCount + ' 条 | 更新: ' + fmtTime(d.pool.updatedAt) + lrTxt;
       var pc = $('previewChips'); pc.textContent = '';
       (d.pool.preview || []).forEach(function(n){
@@ -2057,8 +2118,13 @@ async function loadStatus(){
         x.onclick=function(ev){ev.preventDefault();banNode(n.server+':'+n.port);};
         c.appendChild(x); pc.appendChild(c);
       });
-      renderNodeTable(ALL_NODES);
-    } else { setBadge($('poolBadge'), false, '未初始化'); $('poolMeta').textContent = '请点击右上角“立即抓取并拨测”'; }
+      applyNodeFilter();
+    } else {
+      setBadge($('poolBadge'), false, '未初始化');
+      $('poolMeta').textContent = '请点击右上角“立即抓取并拨测”' + lrTxt;
+      $('previewChips').textContent = '';
+      applyNodeFilter();
+    }
     var pb = $('pinBox'); pb.textContent = '';
     (d.pins || []).forEach(function(entry){
       var c=document.createElement('span'); c.className='chip'; c.style.borderColor='rgba(245,158,11,0.45)';
@@ -2097,14 +2163,27 @@ async function loadStatus(){
     var em = d.email || {}; setBadge($('mailBadge'), em.configured, em.configured ? '已启用' : '未配置');
     $('mailMeta').textContent = em.configured ? ('发件: ' + em.from + ' → 收件: ' + em.to + '\\n上次周报备份: ' + (em.lastBackupAt ? fmtTime(em.lastBackupAt) : '尚未发送')) : '绑定 EMAIL 并设置环境变量 ALERT_FROM / ALERT_TO 后启用';
     $('btnTestMail').disabled = !em.configured; $('btnMailBackup').disabled = !em.configured;
+    var wb = $('weeklyBox'); wb.textContent = '';
+    var wk = d.weekly || { refreshOk: 0, refreshFail: 0, alerts: 0, subTicks: 0, since: null };
+    [
+      '本周刷新成功: ' + (wk.refreshOk || 0),
+      '刷新失败: ' + (wk.refreshFail || 0),
+      '安全告警: ' + (wk.alerts || 0),
+      '活跃拉取周期: ' + (wk.subTicks || 0),
+      wk.since ? ('统计自: ' + fmtTime(wk.since)) : ''
+    ].filter(Boolean).forEach(function(txt){ var c=document.createElement('span'); c.className='chip'; c.textContent=txt; wb.appendChild(c); });
   } catch (e) { $('loginView').classList.remove('hide'); $('appView').classList.add('hide'); }
 }
 async function previewSub(){
   var b = $('btnPreviewSub'); setBusy(b, true, '预览中...');
   try {
     var d = await api('/api/sub/preview?' + currentQueryParams()), kb = (d.summary.yamlBytes / 1024).toFixed(1);
+    var flags = [];
+    if (d.summary.degraded) flags.push('WARP-only 降级');
+    if (d.summary.stalePool) flags.push('节点池过期(>12h)');
+    if (d.summary.banFallback) flags.push('已触发黑名单回退');
     var lines = [
-      '配置体积: ' + kb + ' KB | 规则数: ' + d.summary.ruleCount + (d.summary.degraded ? ' | ⚠️ WARP-only 降级模式' : (' | 两跳: ' + (d.summary.chainMode ? 'ON' : 'OFF'))) + ' | 兼容: ' + d.summary.compatMode,
+      '配置体积: ' + kb + ' KB | 规则数: ' + d.summary.ruleCount + (flags.length ? (' | ⚠️ ' + flags.join(' · ')) : (' | 两跳: ' + (d.summary.chainMode ? 'ON' : 'OFF'))) + ' | 兼容: ' + d.summary.compatMode,
       '策略组 (' + d.summary.groups.length + '): ' + d.summary.groups.join(' · '),
       'WARP 载体 (' + d.warpNodes.length + '): ' + (d.warpNodes.map(function(n){ return n.name; }).join(', ') || '无'),
       'OpenGate 落地 (' + d.gateNodes.length + '): ' + (d.gateNodes.map(function(n){ return (n.pinned ? '📌' : '') + n.cc + ':' + n.proto.toUpperCase() + '(' + n.speedMbps + 'M)'; }).join(', ') || '无（自动降级 WARP 直出）'),
@@ -2117,7 +2196,7 @@ async function login(){ var b=$('loginBtn'); setBusy(b,true,'验证中...'); try
 async function logout(){ try{ await api('/api/logout',{method:'POST'}); }catch(e){} await loadStatus(); }
 async function revokeAll(){ if(!confirm('确定吊销全部已登录会话？'))return; try{ await api('/api/sessions/revoke',{method:'POST'}); toast('已全部踢下线','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); } }
 async function regWarp(type){ var map={all:'btnRegAll',wg:'btnRegWg',masque:'btnRegMq'}, b=$(map[type]); setBusy(b,true,'注册中...'); try{ await api('/api/warp/register',{method:'POST',body:JSON.stringify({type:type})}); toast('WARP 凭证注册成功','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); }finally{ setBusy(b,false); } }
-async function refreshPool(){ var b=$('btnRefresh'); setBusy(b,true,'抓取并拨测中...'); try{ var d=await api('/api/pool/refresh',{method:'POST'}); toast('已刷新 '+d.count+' 落地节点 ('+d.countries.length+' 国)','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); }finally{ setBusy(b,false); } }
+async function refreshPool(){ var b=$('btnRefresh'); setBusy(b,true,'抓取并拨测中...'); try{ var d=await api('/api/pool/refresh',{method:'POST'}); toast('已刷新 '+d.count+' 落地节点 ('+d.countries.length+' 国)','ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); await loadStatus(); }finally{ setBusy(b,false); } }
 async function rotateSeed(){ var b=$('btnRotate'); setBusy(b,true,'切换中...'); try{ var d=await api('/api/seed/rotate',{method:'POST'}); toast('WARP 已切至批次 #'+d.seedEpoch,'ok'); }catch(e){ toast(e.message,'err'); }finally{ setBusy(b,false); } }
 async function pinNode(entry){ try{ await api('/api/pins/add',{method:'POST',body:JSON.stringify({entry:entry})}); toast('已置顶 '+entry,'ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); } }
 async function unpinNode(entry){ try{ await api('/api/pins/remove',{method:'POST',body:JSON.stringify({entry:entry})}); toast('已取消置顶 '+entry,'ok'); await loadStatus(); }catch(e){ toast(e.message,'err'); } }
