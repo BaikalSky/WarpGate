@@ -20,7 +20,7 @@
 
 - **一体化两跳直连**：同一份 YAML 内直接输出 WARP 载体与挂载 `dialer-proxy: "🛟 WARP载体"` 的 OpenVPN 节点，彻底告别跨订阅 `proxy-providers` 兼容问题；支持无缝导入 `ZeroWARP` / `ZeroGate` 备份 JSON。
 - **WARP 载体引擎**：
-  - 2026 验证的 4 条黄金注册端点（`v0a5641` → `v0a4471` → `v0a4005` → `v0a2158`），尊重 `Retry-After`、`PATCH` 自动重试、拦截误返回的 WG 公钥，支持 `WARP_REG_EXTRA` 扩展
+  - 2026 验证的 5 条黄金注册端点（`api.cloudflareclient.com/v0a5641` → `api.devices.cloudflare.com/v0a5641` → `v0a4471` → `v0a4005` → `v0a2158`），尊重 `Retry-After`、同源 `429` 熔断、`PATCH` 自动重试、拦截误返回的 WG 公钥，支持 `WARP_REG_EXTRA` 扩展
   - `MASQUE H2` 前 2 槽保底 `.1`/`.2` 基准入口，其余放开 `162.159.198/199.1–254` 随机去重；`wgCount` / `masqueCount` 均支持设为 `0`（可切纯 MASQUE 或纯 AWG）
   - `awgMode`（`balanced` / `strong` / `off`）、Web Crypto 原生 `PKCS#8 → SEC1` 转换
 - **OpenGate 落地引擎**：

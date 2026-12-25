@@ -22,9 +22,10 @@ const APP_VERSION = '1.3.0';
 const DEFAULT_ADMIN_PATH = '/admin';
 const VPNGATE_API = 'https://www.vpngate.net/api/iphone/';
 
-// 保留 2026 年实测有效的 4 条黄金注册端点，按新到旧顺序降级
+// 保留 2026 年实测有效的 5 条黄金注册端点，优先最新统一域名并按新到旧降级
 const REG_ENDPOINTS = [
   { base: 'https://api.cloudflareclient.com', ver: 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' },
+  { base: 'https://api.devices.cloudflare.com', ver: 'v0a5641', clientVer: 'a-6.38.9-5641', ua: '1.1.1.1/6.38.9-5641 (Android 16.0.0)' },
   { base: 'https://api.cloudflareclient.com', ver: 'v0a4471', clientVer: 'a-6.35-4471', ua: 'WARP for Android' },
   { base: 'https://api.cloudflareclient.com', ver: 'v0a4005', clientVer: 'a-6.30-3596', ua: 'okhttp/3.12.1' },
   { base: 'https://api.cloudflareclient.com', ver: 'v0a2158', clientVer: 'a-6.10-2158', ua: 'okhttp/3.12.1' },
