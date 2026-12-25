@@ -32,11 +32,13 @@ const REG_ENDPOINTS = [
 ];
 
 const WG_CIDRS = ['162.159.192', '162.159.193', '162.159.195', '162.159.204', '188.114.96', '188.114.97', '188.114.98', '188.114.99'];
+const WG_IPV6_PREFIXES = ['2606:4700:100::'];
 const WG_PORTS_PRIORITY = [2408, 4500];
 const WG_PORTS_SECONDARY = [500, 1701];
 
-const MASQUE_IPS = ['162.159.198.1', '162.159.198.2', '162.159.199.1', '162.159.199.2'];
-const MASQUE_H2_CIDRS = ['162.159.198', '162.159.199'];
+const MASQUE_IPS = ['162.159.198.1', '162.159.198.2', '162.159.199.1', '162.159.199.2', '162.159.197.1', '162.159.197.2', '162.159.192.1', '162.159.192.2'];
+const MASQUE_H2_CIDRS = ['162.159.198', '162.159.199', '162.159.197', '162.159.192'];
+const MASQUE_IPV6_PREFIXES = ['2606:4700:102::'];
 const MASQUE_PORTS_PRIORITY = [443, 8443, 4443, 4500];
 const MASQUE_PORTS_SECONDARY = [500, 1701, 8095];
 const MASQUE_SNIS = ['consumer-masque.cloudflareclient.com'];
@@ -1432,6 +1434,16 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
       }
       warpNodes.push({ proto: 'awg', name: `WARP-AWG-${ep.host.split('.').slice(-2).join('.')}-${ep.port}`, server: ep.host, port: ep.port, privateKey: wg.privateKey, peerPublicKey: wg.peerPublicKey, ipv4: wg.ipv4, ipv6: wg.ipv6, reserved: Array.isArray(wg.reserved) && wg.reserved.length === 3 ? wg.reserved : [0, 0, 0], awgOpt });
     }
+    if (enableIpv6 && WG_IPV6_PREFIXES.length) {
+      const v6Host = `${WG_IPV6_PREFIXES[0]}${randInt(1, 0xffff, rng).toString(16)}`;
+      const v6Port = WG_PORTS_PRIORITY[randInt(0, WG_PORTS_PRIORITY.length - 1, rng)];
+      let awgOpt = null;
+      if (awgMode !== 'off') {
+        const awgRng = mulberry32(fnv1a32(`${wg.privateKey}|${v6Host}:${v6Port}|${awgMode}`));
+        awgOpt = computeAwgParams([Math.floor(awgRng() * 256), Math.floor(awgRng() * 256), Math.floor(awgRng() * 256)], awgMode);
+      }
+      warpNodes.push({ proto: 'awg', name: `WARP-AWG-V6-${v6Port}`, server: v6Host, port: v6Port, privateKey: wg.privateKey, peerPublicKey: wg.peerPublicKey, ipv4: wg.ipv4, ipv6: wg.ipv6, reserved: Array.isArray(wg.reserved) && wg.reserved.length === 3 ? wg.reserved : [0, 0, 0], awgOpt });
+    }
   }
   if (mqReady && masqueCount > 0) {
     const mqPriv = ensureSec1P256(masque.privateKey), mqPub = normalizePemKey(masque.peerPublicKey);
@@ -1451,6 +1463,11 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
         if (net === 'h2') usedH2Hosts.add(host);
         warpNodes.push({ proto: net, name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${host.split('.').slice(-2).join('.')}-${ep.port}`, server: host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub, ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net });
       }
+    }
+    if (enableIpv6 && MASQUE_IPV6_PREFIXES.length) {
+      const v6Host = `${MASQUE_IPV6_PREFIXES[0]}${randInt(1, 0xffff, rng).toString(16)}`;
+      const v6Port = MASQUE_PORTS_PRIORITY[randInt(0, MASQUE_PORTS_PRIORITY.length - 1, rng)];
+      warpNodes.push({ proto: 'h3', name: `WARP-QUIC-V6-${v6Port}`, server: v6Host, port: v6Port, privateKey: mqPriv, peerPublicKey: mqPub, ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: 'h3' });
     }
   }
 
