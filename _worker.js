@@ -1,5 +1,5 @@
 /**
- * WarpGate v1.2.1 — Industrial Production Edition
+ * WarpGate v1.3.0 — Industrial Production Edition
  * (Unified WARP + OpenGate Dual-Hop · OpenVPN Handshake Probe · Graceful WARP-Only Fallback · Arcade Runner)
  *
  * 必需绑定：
@@ -124,7 +124,7 @@ const PENDING = { wg: null, masque: null, refresh: null };
 let PUBLIC_STATS_CACHE = { ts: 0, data: null };
 
 /* ============================================================================
- *  统一内核层（16 个共享纯函数，同时驱动后端订阅核心与前台小游戏）
+ *  统一内核层（17 个共享纯函数，同时驱动后端订阅核心与前台小游戏）
  * ============================================================================ */
 
 function fnv1a32(str) {
@@ -636,17 +636,54 @@ async function handleWarpRegister(env, type) {
 
 /* ========================= 黑名单 / 置顶列表 / OpenVPN 握手拨测 / 节点池 ========================= */
 
-function isPrivateOrLocalServer(server) {
-  const s = String(server || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!s || s === 'localhost' || s === '::1') return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(s) || /^fe[89ab][0-9a-f]:/i.test(s)) return true;
-  const ip = ipv4ToInt(s);
-  if (ip !== null) {
-    for (let i = 0; i < PRIVATE_V4_COMPILED.length; i++) {
-      if (((ip & PRIVATE_V4_COMPILED[i].mask) >>> 0) === PRIVATE_V4_COMPILED[i].net) return true;
-    }
+function expandIpv6(addr) {
+  let s = String(addr || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!s || !s.includes(':')) return null;
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = ipv4ToInt(tail);
+    if (v4 === null) return null;
+    s = s.slice(0, lastColon + 1) + ((v4 >>> 16) & 0xffff).toString(16) + ':' + (v4 & 0xffff).toString(16);
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+  const groups = halves.length === 2 ? left.concat(new Array(missing).fill('0'), right) : left;
+  if (groups.length !== 8) return null;
+  const out = new Array(8);
+  for (let i = 0; i < 8; i++) {
+    if (!/^[0-9a-f]{1,4}$/.test(groups[i])) return null;
+    out[i] = groups[i].padStart(4, '0');
+  }
+  return out;
+}
+function isPrivateV4Int(ip) {
+  for (let i = 0; i < PRIVATE_V4_COMPILED.length; i++) {
+    if (((ip & PRIVATE_V4_COMPILED[i].mask) >>> 0) === PRIVATE_V4_COMPILED[i].net) return true;
   }
   return false;
+}
+function isPrivateOrLocalServer(server) {
+  const s = String(server || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!s || s === 'localhost') return true;
+  if (s.includes(':')) {
+    const g = expandIpv6(s);
+    if (!g) return /^f[cd][0-9a-f]{2}:/.test(s) || /^fe[89ab][0-9a-f]:/.test(s);
+    const first = parseInt(g[0], 16);
+    if (g[0] === '0000' && g[1] === '0000' && g[2] === '0000' && g[3] === '0000' && g[4] === '0000' && g[5] === '0000' && g[6] === '0000' && (g[7] === '0000' || g[7] === '0001')) return true;
+    if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return true;
+    if (g[0] === '0000' && g[1] === '0000' && g[2] === '0000' && g[3] === '0000' && g[4] === '0000' && g[5] === 'ffff') {
+      const mapped = (((parseInt(g[6], 16) << 16) | parseInt(g[7], 16)) >>> 0);
+      return isPrivateV4Int(mapped);
+    }
+    return false;
+  }
+  const ip = ipv4ToInt(s);
+  return ip !== null ? isPrivateV4Int(ip) : false;
 }
 function sanitizePemText(pem) {
   return String(pem || '').replace(/[\r\u2028\u2029]+/g, '\n').trim().split('\n').map((l) => l.trim()).filter((l) => l && /^[A-Za-z0-9+/= \-:._#]+$/.test(l)).join('\n');
@@ -843,7 +880,7 @@ async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
 
   if (!preCandidates.length) throw new Error('未能从 VPN Gate 解析出有效候选节点');
 
-  // 按国家和评分初选出 Top 60，避免为无用节点解码 Base64
+  // 按国家和评分初选出 Top 64，避免为无用节点解码 Base64
   preCandidates.sort((a, b) => (b.preRank || 0) - (a.preRank || 0));
   const topCandidates = preCandidates.slice(0, 64);
 
@@ -884,7 +921,7 @@ async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
   if (prevCount >= 10 && picked.length < Math.max(4, Math.floor(prevCount * 0.25))) throw new Error(`上游返回节点骤降（${picked.length} vs ${prevCount}），已拒绝覆盖`);
   const usedBlobs = {};
   for (const n of picked) for (const rk of ['caRef', 'certRef', 'keyRef', 'taRef', 'tcRef', 'tcv2Ref']) if (n[rk] && blobs[n[rk]]) usedBlobs[n[rk]] = blobs[n[rk]];
-  return { version: 2, source, updatedAt: new Date().toISOString(), ts: Date.now(), totalParsed: rawNodes.length, qualifiedCount: quality.length, countries: [...new Set(picked.map((n) => n.cc))].sort(), blobs: usedBlobs, nodes: picked };
+  return { version: 2, source, updatedAt: new Date().toISOString(), ts: Date.now(), totalParsed, decodedCount: rawNodes.length, qualifiedCount: quality.length, countries: [...new Set(picked.map((n) => n.cc))].sort(), blobs: usedBlobs, nodes: picked };
 }
 
 /**
@@ -1015,7 +1052,12 @@ async function sendBackupEmail(env, selfHost, reason) {
   return { messageId: res?.messageId || '', sentAt };
 }
 
-function getRateLimitKey(request) { const raw = request.headers.get('CF-Connecting-IP') || 'unknown'; return raw.includes(':') ? (KV_KEYS.FAIL_PREFIX + 'v6:' + raw.split(':').slice(0, 4).join(':')) : (KV_KEYS.FAIL_PREFIX + raw); }
+function getRateLimitKey(request) {
+  const raw = String(request.headers.get('CF-Connecting-IP') || 'unknown').trim().toLowerCase();
+  if (!raw.includes(':')) return KV_KEYS.FAIL_PREFIX + raw;
+  const g = expandIpv6(raw);
+  return KV_KEYS.FAIL_PREFIX + 'v6:' + (g ? g.slice(0, 4).join(':') : raw.split(':').slice(0, 4).join(':'));
+}
 function checkSameOrigin(request, url) {
   const origin = request.headers.get('Origin'); if (origin) return origin === url.origin;
   const referer = request.headers.get('Referer'); if (referer) { try { return new URL(referer).origin === url.origin; } catch { return false; } }
@@ -1428,7 +1470,7 @@ function textResp(body, status = 200) { return new Response(body, { status, head
 function jsonResp(obj, status = 200, extraHeaders = {}) { return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...SEC_HEADERS, ...extraHeaders } }); }
 
 /* ============================================================================
- *  前台公开页面：WarpGate · 光纤跃迁（单模式 · 16 核心函数全融合）
+ *  前台公开页面：WarpGate · 光纤跃迁（单模式 · 17 核心函数全融合）
  * ============================================================================ */
 
 function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
@@ -1474,7 +1516,7 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
 <body>
 <div class="wrap">
   <header class="top">
-    <div class="brand"><div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></div><div><h1>WarpGate · 光纤跃迁</h1><div class="sub">上下切道 · 撞绿门加速 · 躲红球 · 16 核心函数全融合</div></div></div>
+    <div class="brand"><div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></div><div><h1>WarpGate · 光纤跃迁</h1><div class="sub">上下切道 · 撞绿门加速 · 躲红球 · 17 核心函数全融合</div></div></div>
     <div style="display:flex;gap:8px;align-items:center"><span class="pill">SEED <strong id="seedLabel">-</strong></span><button id="btnSound" class="btn-icon" onclick="toggleSound()">🔊 音效开</button></div>
   </header>
   <div id="liveBanner" class="live-bar">正在同步脱敏节点世界...</div>
@@ -1496,7 +1538,7 @@ function buildGameHtml(publicSeed, isCustomAdminPath, publicStats) {
       </div>
     </div>
     <div id="feed" class="feed">键盘 ↑/↓、W/S、1/2/3，或直接点选三条跑道移动</div>
-    <div id="engineTag" class="engine-bar">16 核心函数就绪</div>
+    <div id="engineTag" class="engine-bar">17 核心函数就绪</div>
   </section>
   <div class="footer">WarpGate <span id="verDot">v${APP_VERSION}</span> · Zero External Assets · 100% Core-Fused Arcade</div>
 </div>
@@ -1567,7 +1609,7 @@ function loop(ts){
   for(var fi=G.floats.length-1;fi>=0;fi--){var fl=G.floats[fi];fl.y-=42*dt;fl.life-=1.4*dt;if(fl.life<=0)G.floats.splice(fi,1);}
   draw(); if(G.running) G.raf = requestAnimationFrame(loop);
 }
-function endGame(){ G.running=false;cancelAnimationFrame(G.raf);var sc=Object.keys(G.blobDict).length,pct=G.totalRefs>0?Math.max(0,Math.round((1-sc/G.totalRefs)*100)):0;$('ovTitle').textContent='跃迁结束';$('ovDesc').textContent='与 WarpGate 16 个核心纯函数完全同源运行';$('ovStats').textContent='本局得分: '+G.score+'  |  最高: '+store.best+NL+'internBlob() 去重省流: '+pct+'%';$('ovStats').classList.remove('hide');$('ovBtn').textContent='再来一局';$('overlay').classList.remove('hide'); }
+function endGame(){ G.running=false;cancelAnimationFrame(G.raf);var sc=Object.keys(G.blobDict).length,pct=G.totalRefs>0?Math.max(0,Math.round((1-sc/G.totalRefs)*100)):0;$('ovTitle').textContent='跃迁结束';$('ovDesc').textContent='与 WarpGate 17 个核心纯函数完全同源运行';$('ovStats').textContent='本局得分: '+G.score+'  |  最高: '+store.best+NL+'internBlob() 去重省流: '+pct+'%';$('ovStats').classList.remove('hide');$('ovBtn').textContent='再来一局';$('overlay').classList.remove('hide'); }
 function rRect(x,y,w,h,r){ ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath(); }
 function draw(){
   var w=cv.width,h=cv.height;ctx.save();if(G.shake>0){ctx.translate((Math.random()-0.5)*G.shake,(Math.random()-0.5)*G.shake);G.shake*=0.8;if(G.shake<0.4)G.shake=0;}ctx.clearRect(0,0,w,h);
@@ -1590,7 +1632,7 @@ buildWorldFromCore(); $('btnSound').textContent = store.sound ? '🔊 音效开'
 }
 
 /* ============================================================================
- *  隐藏后台管理面板（WarpGate v1.2.1）
+ *  隐藏后台管理面板（WarpGate v1.3.0）
  * ============================================================================ */
 
 function buildAdminHtml(adminPath) {

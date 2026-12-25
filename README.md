@@ -11,7 +11,7 @@
 
 | 路径 | 职责 | 特点 |
 | :--- | :--- | :--- |
-| `/` | 前台 **WarpGate · 光纤跃迁** | 单模式 3 跑道街机、与后端共享 16 个纯函数、只读脱敏统计（5 分钟内存缓存）、零敏感泄露 |
+| `/` | 前台 **WarpGate · 光纤跃迁** | 单模式 3 跑道街机、与后端共享 17 个纯函数、只读脱敏统计（5 分钟内存缓存）、零敏感泄露 |
 | `/admin`（或 `env.ADMIN_PATH`） | 隐藏管理控制台 | 全节点健康看板、置顶/拉黑、订阅结构预览、实时参数链接生成器、联合体检与备份 |
 | `/sub?token=...` | mihomo / concord YAML 订阅 | `profile-title: WarpGate`、支持 `ETag`/`304`、`HEAD`、`X-WarpGate-Nodes` 与 `X-WarpGate-Degraded` |
 | `/health` / `/health?strict=1` | 存活与健康探针 | `?strict=1` 在无凭证、节点 `< 4` 或超 12h 未更新时返回 `503`（适合 Uptime Kuma 监控） |
@@ -48,6 +48,7 @@
 | `&awg=balanced\|strong\|off` | 切换 WARP 混淆档位 |
 | `&wgc=8` / `&mqc=4` | 分别覆盖 WARP AWG 数量（0–24）与 MASQUE H2/QUIC 数量（0–16） |
 | `&rules=cn\|minimal` | 切换完整分流 / 极简离线规则 |
+| `&split=1\|0` | 开关双轨智能分流（仅 `cn` 规则生效：大流量走 WARP 直出，AI/其余走两跳） |
 | `&country=1\|0` | 开关按国家自动建测速分组 |
 | `&ads=1\|0` | 开关 `🛡️ 广告拦截` 策略组 |
 | `&ipv6=1\|0` | 开关 IPv6 双栈 |

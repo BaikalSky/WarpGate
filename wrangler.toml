@@ -13,6 +13,7 @@ crons = ["0 */3 * * *"]
 # Secrets / Env Vars:
 #   ADMIN               -> 后台强密码 (>= 8 位，必填)
 #   ADMIN_PATH          -> 自定义后台路径（可选，默认 /admin）
+#   WARP_REG_EXTRA      -> 自定义 WARP 注册端点或反代（可选，逗号分隔）
 #   VPNGATE_MIRROR_URL  -> 备用 CSV 镜像 URL（可选，逗号分隔）
 #   ALERT_FROM          -> 发件地址（可选）
 #   ALERT_TO            -> 已验证收件邮箱（可选）

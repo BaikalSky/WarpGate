@@ -39,7 +39,7 @@ jobs:
             echo "No Linux x86_64 concord binary found in latest release, skipping."
           fi
 
-      - name: Run full v1.2.0 assertions & validate dual-hop YAML
+      - name: Run full v1.3.0 assertions & validate dual-hop YAML
         run: |
           mkdir -p /tmp/mihomo
           openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci-key.pem -out /tmp/ci-cert.pem -days 1 -subj "/CN=warpgate-ci" 2>/dev/null
@@ -146,7 +146,31 @@ jobs:
             assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:7:7::1' } }), env, ctx)).status, 401);
           }
           assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:7:7::88' } }), env, ctx)).status, 429);
-          console.log('All WarpGate v1.2.0 assertions passed!');
+
+          // 7. IPv6 压缩前缀区分（2001:db8::1 与 2001:db8:1::1 属不同 /64，不应误碰撞）
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8::1' } }), env, ctx)).status, 401);
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:0:0::2' } }), env, ctx)).status, 401);
+          for (let i = 0; i < 3; i++) {
+            assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:0000:0000::99' } }), env, ctx)).status, 401);
+          }
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8::abcd' } }), env, ctx)).status, 429);
+          assert.equal((await worker.fetch(new Request('https://ci.example.com/api/status', { headers: { Authorization: 'Bearer bad', 'CF-Connecting-IP': '2001:db8:1::1' } }), env, ctx)).status, 401);
+
+          // 8. IPv4-mapped IPv6 与展开回环地址拦截（/api/pool/upload）
+          const badUpload = await worker.fetch(new Request('https://ci.example.com/api/pool/upload', {
+            method: 'POST', headers: authHdr,
+            body: JSON.stringify({
+              blobs: { ca_1: certPem, ct_1: certPem, ky_1: keyPem },
+              nodes: [
+                { server: '::ffff:127.0.0.1', port: 443, proto: 'tcp', cc: 'US', caRef: 'ca_1', certRef: 'ct_1', keyRef: 'ky_1' },
+                { server: '0:0:0:0:0:0:0:1', port: 443, proto: 'tcp', cc: 'US', caRef: 'ca_1', certRef: 'ct_1', keyRef: 'ky_1' },
+                { server: '::ffff:10.0.0.1', port: 443, proto: 'tcp', cc: 'US', caRef: 'ca_1', certRef: 'ct_1', keyRef: 'ky_1' },
+              ],
+            }),
+          }), env, ctx);
+          assert.equal(badUpload.status, 400);
+
+          console.log('All WarpGate v1.3.0 assertions passed!');
           EOF
           node ./.ci-test.mjs
           rm -f ./.ci-test.mjs
