@@ -56,6 +56,7 @@ const KV_KEYS = {
   WEEKLY: 'wg:obs:weekly:v1',
   LAST_BACKUP_MAIL: 'wg:obs:lastBackupMail:v1',
   LAST_ALERT_MAIL: 'wg:obs:lastCronAlert:v1',
+  REFRESH_META: 'wg:obs:refreshMeta:v1',
   FAIL_PREFIX: 'wg:auth:fail:',
 };
 
@@ -128,12 +129,19 @@ const HTML_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'uns
 
 const PENDING = { wg: null, masque: null, refresh: null };
 let PUBLIC_STATS_CACHE = { ts: 0, data: null };
-const CFG_CACHE = { settings: new Map(), lists: new Map() };
+const CFG_CACHE = new WeakMap();
 const WEEKLY_COOLDOWN = { alerts: 0, subTicks: 0 };
-function invalidateCfgCache(key) {
-  if (!key || key === 'settings') CFG_CACHE.settings.clear();
-  if (!key) CFG_CACHE.lists.clear();
-  else if (key !== 'settings') CFG_CACHE.lists.delete(key);
+function getKvCache(env) {
+  let c = CFG_CACHE.get(env.KV);
+  if (!c) { c = { settings: new Map(), lists: new Map() }; CFG_CACHE.set(env.KV, c); }
+  return c;
+}
+function invalidateCfgCache(env, key) {
+  const c = env?.KV ? CFG_CACHE.get(env.KV) : null;
+  if (!c) return;
+  if (!key || key === 'settings') c.settings.clear();
+  if (!key) c.lists.clear();
+  else if (key !== 'settings') c.lists.delete(key);
 }
 
 /* ============================================================================
@@ -381,14 +389,14 @@ export default {
       }
       if (path === '/health') {
         if (method !== 'GET' && method !== 'HEAD') return textResp('Method Not Allowed', 405);
-        const [wg, mq, pool] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json')]);
+        const [wg, mq, pool, lastRefresh] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json')]);
         const wgReady = isValidWgCred(wg), mqReady = isValidMasqueCred(mq);
         const poolCount = Array.isArray(pool?.nodes) ? pool.nodes.length : 0;
         const poolAgeMin = pool?.ts ? Math.round((Date.now() - pool.ts) / 60000) : null;
         const healthy = (wgReady || mqReady) && poolCount >= 4 && (poolAgeMin !== null && poolAgeMin <= POOL_STALE_MS / 60000);
         const status = url.searchParams.get('strict') === '1' && !healthy ? 503 : 200;
         if (method === 'HEAD') return new Response(null, { status, headers: { 'cache-control': 'no-store', ...SEC_HEADERS } });
-        return jsonResp({ ok: true, healthy, app: APP_NAME, version: APP_VERSION, wgReady, masqueReady: mqReady, poolCount, poolAgeMin, tcpProbed: pool?.tcpProbed || 0, tcpAlive: pool?.tcpAlive || 0, emailReady: isEmailConfigured(env), ts: new Date().toISOString() }, status);
+        return jsonResp({ ok: true, healthy, app: APP_NAME, version: APP_VERSION, wgReady, masqueReady: mqReady, poolCount, poolAgeMin, tcpProbed: pool?.tcpProbed || 0, tcpAlive: pool?.tcpAlive || 0, lastRefresh: lastRefresh || null, emailReady: isEmailConfigured(env), ts: new Date().toISOString() }, status);
       }
       if (path === '/sub') {
         if (method !== 'GET' && method !== 'HEAD') return textResp('Method Not Allowed', 405);
@@ -402,8 +410,7 @@ export default {
       if (path === '/api/logout') {
         if (method !== 'POST') return jsonResp({ error: 'Method Not Allowed' }, 405);
         if (!checkSameOrigin(request, url)) return jsonResp({ error: 'Forbidden (Origin mismatch)' }, 403);
-        await bumpSessionVersion(env);
-        return jsonResp({ ok: true }, 200, { 'set-cookie': `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0` });
+        return jsonResp({ ok: true, scope: 'current' }, 200, { 'set-cookie': `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0` });
       }
       if (path.startsWith('/api/')) {
         const auth = await verifySession(request, env, ctx);
@@ -441,13 +448,13 @@ export default {
           const current = await getSettings(env, url.hostname);
           const settings = sanitizeSettings({ ...body, seedEpoch: current.seedEpoch }, url.hostname);
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(settings));
-          invalidateCfgCache('settings');
+          invalidateCfgCache(env, 'settings');
           return jsonResp({ ok: true, settings });
         }
         if (path === '/api/seed/rotate' && method === 'POST') {
           const current = await getSettings(env, url.hostname), next = { ...current, seedEpoch: current.seedEpoch + 1 };
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(next));
-          invalidateCfgCache('settings');
+          invalidateCfgCache(env, 'settings');
           return jsonResp({ ok: true, seedEpoch: next.seedEpoch, settings: next });
         }
         if (path === '/api/token/reset' && method === 'POST') {
@@ -538,7 +545,7 @@ export default {
         } else if (cmd === 'rotate') {
           const cur = await getSettings(env, ''), next = { ...cur, seedEpoch: cur.seedEpoch + 1 };
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(next));
-          invalidateCfgCache('settings');
+          invalidateCfgCache(env, 'settings');
           await sendMail(env, { subject: `[${APP_NAME}] WARP 批次已切换 #${next.seedEpoch}`, text: `新批次 #${next.seedEpoch} 已生效。` });
         } else if (cmd === 'backup') {
           await sendBackupEmail(env, '', '邮件指令触发周报与备份');
@@ -718,11 +725,11 @@ function isNodeInSet(node, set) {
   return set.has(`${node.server}:${node.port}`.toLowerCase()) || set.has(String(node.server || '').toLowerCase()) || Boolean(node.hostName && set.has(String(node.hostName).toLowerCase()));
 }
 async function getList(env, key) {
-  const now = Date.now(), cached = CFG_CACHE.lists.get(key);
+  const c = getKvCache(env), now = Date.now(), cached = c.lists.get(key);
   if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data.slice();
   const raw = await env.KV.get(key, 'json');
   const data = Array.isArray(raw) ? raw.map(normalizeListEntry).filter(Boolean) : [];
-  CFG_CACHE.lists.set(key, { ts: now, data });
+  c.lists.set(key, { ts: now, data });
   return data.slice();
 }
 async function handleListMutate(request, env, kvKey, respField, maxLen, op) {
@@ -737,7 +744,7 @@ async function handleListMutate(request, env, kvKey, respField, maxLen, op) {
     }
   } else { list = list.filter((x) => x !== entry); }
   await env.KV.put(kvKey, JSON.stringify(list));
-  invalidateCfgCache(kvKey);
+  invalidateCfgCache(env, kvKey);
   return jsonResp({ ok: true, [respField]: list });
 }
 
@@ -1045,10 +1052,13 @@ async function refreshPool(env, opts = {}) {
   const skipProbe = Boolean(opts.skipProbe);
   if (!PENDING.refresh) {
     PENDING.refresh = (async () => {
+      const t0 = Date.now();
+      let stage = 'fetch';
       const [prevPool, bans, pins] = await Promise.all([env.KV.get(KV_KEYS.POOL, 'json'), getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST)]);
       const banSet = new Set(bans), pinSet = new Set(pins);
       try {
         const pool = await fetchAndParseVpnGate(env, prevPool, banSet, pinSet);
+        stage = 'probe';
         const probed = skipProbe ? { nodes: pool.nodes, probed: 0, alive: 0, skipped: true } : await probePoolTcp(pool.nodes, prevPool);
         pool.nodes = applyPinsFirst(probed.nodes, pinSet, MAX_STORED_CANDIDATES, DEFAULT_PREF_CCS, 'all');
         pool.countries = [...new Set(pool.nodes.map((n) => n.cc))].sort();
@@ -1057,14 +1067,17 @@ async function refreshPool(env, opts = {}) {
         for (const n of pool.nodes) for (const rk of ['caRef', 'certRef', 'keyRef', 'taRef', 'tcRef', 'tcv2Ref']) if (n[rk] && pool.blobs[n[rk]]) usedBlobs[n[rk]] = pool.blobs[n[rk]];
         pool.blobs = usedBlobs;
         const stats = buildPublicStats(pool);
-        await Promise.all([env.KV.put(KV_KEYS.POOL, JSON.stringify(pool)), env.KV.put(KV_KEYS.PUBLIC_STATS, JSON.stringify(stats)), env.KV.delete(KV_KEYS.REFRESH_BACKOFF)]);
+        stage = 'save';
+        const meta = { ok: true, stage: 'ok', durationMs: Date.now() - t0, nodes: pool.nodes.length, totalParsed: pool.totalParsed || 0, tcpProbed: probed.probed, tcpAlive: probed.alive, error: null, ts: Date.now(), time: new Date().toISOString() };
+        await Promise.all([env.KV.put(KV_KEYS.POOL, JSON.stringify(pool)), env.KV.put(KV_KEYS.PUBLIC_STATS, JSON.stringify(stats)), env.KV.put(KV_KEYS.REFRESH_META, JSON.stringify(meta)), env.KV.delete(KV_KEYS.REFRESH_BACKOFF)]);
         PUBLIC_STATS_CACHE = { ts: Date.now(), data: sanitizePublicStatsForView(stats) };
         const shouldSaveLastGood = pool.nodes.length >= 6 && (probed.skipped || probed.alive >= Math.min(6, probed.probed)) && (!prevPool?.ts || Date.now() - prevPool.ts >= TCP_REUSE_MS || pool.nodes.length >= (prevPool.nodes?.length || 0));
         if (shouldSaveLastGood) await env.KV.put(KV_KEYS.LAST_GOOD, JSON.stringify(pool));
         await bumpWeekly(env, 'refreshOk');
         return pool;
       } catch (e) {
-        await Promise.all([env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => { }), bumpWeekly(env, 'refreshFail')]);
+        const meta = { ok: false, stage, durationMs: Date.now() - t0, nodes: Array.isArray(prevPool?.nodes) ? prevPool.nodes.length : 0, totalParsed: 0, tcpProbed: 0, tcpAlive: 0, error: String(e?.message || e).slice(0, 200), ts: Date.now(), time: new Date().toISOString() };
+        await Promise.all([env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => { }), env.KV.put(KV_KEYS.REFRESH_META, JSON.stringify(meta)).catch(() => { }), bumpWeekly(env, 'refreshFail')]);
         throw e;
       }
     })().finally(() => { PENDING.refresh = null; });
@@ -1228,10 +1241,11 @@ async function verifySession(request, env, ctx) {
 async function hmacSign(message, secret) { const enc = new TextEncoder(), key = await crypto.subtle.importKey('raw', enc.encode(String(secret)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(message)))); }
 
 async function handleStatus(env, url, adminPath) {
-  const [wg, masque, pool, settings, subToken, audit, lastBackup, bans, pins] = await Promise.all([
+  const [wg, masque, pool, settings, subToken, audit, lastBackup, lastRefresh, bans, pins] = await Promise.all([
     env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'),
     getSettings(env, url.hostname), getOrCreateSubToken(env), env.KV.get(KV_KEYS.AUDIT, 'json'),
-    env.KV.get(KV_KEYS.LAST_BACKUP_MAIL, 'json'), getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
+    env.KV.get(KV_KEYS.LAST_BACKUP_MAIL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json'),
+    getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
   ]);
   const banSet = new Set(bans), pinSet = new Set(pins), baseSub = `${url.origin}/sub?token=${subToken}`;
   const rawNodes = (Array.isArray(pool?.nodes) ? pool.nodes : []).filter((n) => !isNodeInSet(n, banSet));
@@ -1241,8 +1255,8 @@ async function handleStatus(env, url, adminPath) {
     ok: true, app: APP_NAME, version: APP_VERSION, adminPath,
     wg: isValidWgCred(wg) ? { deviceId: String(wg.deviceId || '').slice(0, 8), ipv4: wg.ipv4, updatedAt: wg.updatedAt } : null,
     masque: isValidMasqueCred(masque) ? { deviceId: String(masque.deviceId || '').slice(0, 8), ipv4: masque.ipv4, updatedAt: masque.updatedAt } : null,
-    pool: pool ? { source: pool.source || 'vpngate', count: rawNodes.length, totalParsed: pool.totalParsed || rawNodes.length, tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, countries: pool.countries || [], blobCount: Object.keys(pool.blobs || {}).length, updatedAt: pool.updatedAt || null, preview: applyPinsFirst(rawNodes, pinSet, 8, settings.preferredCcs, settings.protoFilter).map(mapRow), allNodes } : null,
-    bans, pins, settings, audit: audit || null,
+    pool: pool ? { source: pool.source || 'vpngate', count: rawNodes.length, totalParsed: pool.totalParsed || rawNodes.length, tcpProbed: pool.tcpProbed || 0, tcpAlive: pool.tcpAlive || 0, countries: pool.countries || [], blobCount: Object.keys(pool.blobs || {}).length, updatedAt: pool.updatedAt || null, lastRefresh: lastRefresh || null, preview: applyPinsFirst(rawNodes, pinSet, 8, settings.preferredCcs, settings.protoFilter).map(mapRow), allNodes } : null,
+    bans, pins, settings, audit: audit || null, lastRefresh: lastRefresh || null,
     email: { configured: isEmailConfigured(env), from: env.ALERT_FROM ? maskEmail(env.ALERT_FROM) : '', to: env.ALERT_TO ? maskEmail(env.ALERT_TO) : '', lastBackupAt: lastBackup?.time || null },
     subToken, urls: { default: baseSub, directWarp: `${baseSub}&chain=0`, minimal: `${baseSub}&rules=minimal` },
   });
@@ -1275,10 +1289,10 @@ async function handleImport(request, env, selfHost) {
   const imported = [];
   if (data.wg !== undefined && data.wg !== null) { if (!isValidWgCred(data.wg)) return jsonResp({ error: 'WireGuard 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.WG, JSON.stringify(data.wg)); imported.push('wg'); }
   if (data.masque !== undefined && data.masque !== null) { const cleanMq = { ...data.masque, privateKey: ensureSec1P256(data.masque.privateKey), peerPublicKey: normalizePemKey(data.masque.peerPublicKey) }; if (!isValidMasqueCred(cleanMq)) return jsonResp({ error: 'MASQUE 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(cleanMq)); imported.push('masque'); }
-  if (data.settings && typeof data.settings === 'object') { await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(data.settings, selfHost))); invalidateCfgCache('settings'); imported.push('settings'); }
+  if (data.settings && typeof data.settings === 'object') { await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(data.settings, selfHost))); invalidateCfgCache(env, 'settings'); imported.push('settings'); }
   if (typeof data.subToken === 'string' && /^[a-f0-9]{16,64}$/i.test(data.subToken)) { await env.KV.put(KV_KEYS.SUB_TOKEN, data.subToken); imported.push('subToken'); }
-  if (Array.isArray(data.bans)) { await env.KV.put(KV_KEYS.BAN_LIST, JSON.stringify([...new Set(data.bans.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_BANS))); invalidateCfgCache(KV_KEYS.BAN_LIST); imported.push('bans'); }
-  if (Array.isArray(data.pins)) { await env.KV.put(KV_KEYS.PIN_LIST, JSON.stringify([...new Set(data.pins.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_PINS))); invalidateCfgCache(KV_KEYS.PIN_LIST); imported.push('pins'); }
+  if (Array.isArray(data.bans)) { await env.KV.put(KV_KEYS.BAN_LIST, JSON.stringify([...new Set(data.bans.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_BANS))); invalidateCfgCache(env, KV_KEYS.BAN_LIST); imported.push('bans'); }
+  if (Array.isArray(data.pins)) { await env.KV.put(KV_KEYS.PIN_LIST, JSON.stringify([...new Set(data.pins.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_PINS))); invalidateCfgCache(env, KV_KEYS.PIN_LIST); imported.push('pins'); }
   if (!imported.length) return jsonResp({ error: '未检测到有效导入字段' }, 400);
   return jsonResp({ ok: true, imported });
 }
@@ -1322,10 +1336,10 @@ function sanitizeProbeUrl(raw, selfHost) {
 async function getOrCreateSubToken(env) { let t = await env.KV.get(KV_KEYS.SUB_TOKEN); if (!t) t = await resetSubToken(env); return t; }
 async function resetSubToken(env) { const t = bytesToHex(crypto.getRandomValues(new Uint8Array(24))); await env.KV.put(KV_KEYS.SUB_TOKEN, t); return t; }
 async function getSettings(env, selfHost) {
-  const key = String(selfHost || ''), now = Date.now(), cached = CFG_CACHE.settings.get(key);
+  const c = getKvCache(env), key = String(selfHost || ''), now = Date.now(), cached = c.settings.get(key);
   if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data;
   const data = sanitizeSettings((await env.KV.get(KV_KEYS.SETTINGS, 'json')) || {}, selfHost);
-  CFG_CACHE.settings.set(key, { ts: now, data });
+  c.settings.set(key, { ts: now, data });
   return data;
 }
 
@@ -1416,12 +1430,15 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   }
 
   const banSet = new Set(bans), pinSet = new Set(pins);
-  let sourceNodes = (Array.isArray(pool?.nodes) ? pool.nodes : []).filter((n) => !isNodeInSet(n, banSet) && !isPrivateOrLocalServer(n.server));
-  if (!sourceNodes.length) sourceNodes = (Array.isArray(pool?.nodes) ? pool.nodes : []).filter((n) => !isPrivateOrLocalServer(n.server));
+  const publicPoolNodes = (Array.isArray(pool?.nodes) ? pool.nodes : []).filter((n) => !isPrivateOrLocalServer(n.server));
+  let sourceNodes = publicPoolNodes.filter((n) => !isNodeInSet(n, banSet));
+  let banFallback = false;
+  if (!sourceNodes.length && publicPoolNodes.length > 0) { sourceNodes = publicPoolNodes; banFallback = true; }
+  const stalePool = Boolean(pool?.ts && Date.now() - pool.ts > POOL_STALE_MS);
   if (strictCc) { const ccSet = new Set(preferredCcs), narrowed = sourceNodes.filter((n) => ccSet.has(n.cc)); if (narrowed.length) sourceNodes = narrowed; }
   const gateNodes = applyPinsFirst(sourceNodes, pinSet, gateCount, preferredCcs, protoFilter);
 
-  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, splitMode, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes };
+  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, splitMode, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, bans, pins, pinSet, warpNodes, gateNodes, banFallback, stalePool };
 }
 
 async function handleSubPreview(env, url) {
@@ -1429,7 +1446,7 @@ async function handleSubPreview(env, url) {
   const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode, plan.splitMode);
   return jsonResp({
     ok: true,
-    summary: { degraded: plan.gateNodes.length === 0, chainMode: plan.chainMode, splitMode: plan.splitMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
+    summary: { degraded: plan.gateNodes.length === 0, banFallback: plan.banFallback, stalePool: plan.stalePool, chainMode: plan.chainMode, splitMode: plan.splitMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
     warpNodes: plan.warpNodes.map((n) => ({ name: n.name, proto: n.proto, server: n.server, port: n.port })),
     gateNodes: plan.gateNodes.map((n) => ({ cc: n.cc, proto: n.proto, server: n.server, port: n.port, speedMbps: n.speedMbps, pingMs: n.pingMs, pinned: isNodeInSet(n, plan.pinSet) })),
   });
@@ -1458,13 +1475,17 @@ async function handleSub(request, env, url, ctx) {
     const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(etagInput));
     etag = `"wgate-${bytesToHex(new Uint8Array(hashBuf).slice(0, 12))}"`;
   }
+  const degradedFlags = [];
+  if (degraded) degradedFlags.push('warp-only');
+  if (plan.stalePool) degradedFlags.push('stale-pool');
+  if (plan.banFallback) degradedFlags.push('ban-fallback');
   const subHeaders = {
     'content-type': 'text/yaml; charset=utf-8',
     'cache-control': plan.forceRefresh ? 'no-store' : 'private, no-cache, must-revalidate',
     'profile-title': APP_NAME, 'profile-update-interval': '3',
     'content-disposition': `attachment; filename="${APP_NAME}.yaml"`,
     'x-warpgate-nodes': `warp=${plan.warpNodes.length},gate=${plan.gateNodes.length}`,
-    ...(degraded ? { 'x-warpgate-degraded': 'warp-only' } : {}),
+    ...(degradedFlags.length ? { 'x-warpgate-degraded': degradedFlags.join(',') } : {}),
     ...(etag ? { etag } : {}), ...SEC_HEADERS,
   };
   if (etag && etagMatches(request.headers.get('If-None-Match'), etag)) return new Response(null, { status: 304, headers: subHeaders });
@@ -1508,7 +1529,7 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
       proxyLines.push(`  - name: ${yq(n.name)}`, `    type: wireguard`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    ip: ${yq(n.ipv4)}`, `    ipv6: ${yq(n.ipv6)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    private-key: ${yq(n.privateKey)}`, `    reserved: [${n.reserved.join(', ')}]`, `    allowed-ips: ['0.0.0.0/0', '::/0']`, `    udp: true`, `    mtu: 1280`, `    persistent-keepalive: 25`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
       if (n.awgOpt) proxyLines.push(`    amnezia-wg-option:`, `      jc: ${n.awgOpt.jc}`, `      jmin: ${n.awgOpt.jmin}`, `      jmax: ${n.awgOpt.jmax}`, `      s1: 0`, `      s2: 0`, `      h1: 1`, `      h2: 2`, `      h3: 3`, `      h4: 4`);
     } else {
-      proxyLines.push(`  - name: ${yq(n.name)}`, `    type: masque`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    ip: ${yq(`${n.ipv4}/32`)}`, `    ipv6: ${yq(`${n.ipv6}/128`)}`, `    mtu: 1280`, `    udp: true`, `    sni: ${yq(n.sni)}`, `    network: ${n.network === 'h3' ? 'quic' : n.network}`, `    handshake-timeout: 10`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`, ...(n.network === 'h3' ? [`    congestion-controller: bbr`, `    bbr-profile: standard`] : [])] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
+      proxyLines.push(`  - name: ${yq(n.name)}`, `    type: masque`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    ip: ${yq(`${n.ipv4}/32`)}`, `    ipv6: ${yq(`${n.ipv6}/128`)}`, `    mtu: 1280`, `    udp: true`, `    sni: ${yq(n.sni)}`, `    network: ${n.network === 'h3' ? 'quic' : n.network}`, `    handshake-timeout: 10`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`, ...(n.network === 'h3' ? [`    bbr-profile: standard`] : [])] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
     }
   }
   const ccCounter = {}, byCc = {}, gateNames = [], pemCache = new Map();
@@ -2025,7 +2046,9 @@ async function loadStatus(){
     if (d.pool && d.pool.count > 0) {
       setBadge($('poolBadge'), true, d.pool.count + ' 个节点');
       var tcpTxt = d.pool.tcpProbed ? (' | 握手存活 ' + d.pool.tcpAlive + '/' + d.pool.tcpProbed) : '';
-      $('poolMeta').textContent = '来源: ' + d.pool.source + ' | 解析: ' + d.pool.totalParsed + ' | 缓存: ' + d.pool.count + tcpTxt + ' | 国家: ' + (d.pool.countries || []).join(', ') + '\\n去重证书: ' + d.pool.blobCount + ' 条 | 更新: ' + fmtTime(d.pool.updatedAt);
+      var lr = d.pool.lastRefresh || d.lastRefresh;
+      var lrTxt = lr ? ('\\n最近刷新: ' + (lr.ok ? '成功' : ('失败[' + lr.stage + ': ' + (lr.error || '') + ']')) + ' · 耗时 ' + lr.durationMs + 'ms (' + fmtTime(lr.time) + ')') : '';
+      $('poolMeta').textContent = '来源: ' + d.pool.source + ' | 解析: ' + d.pool.totalParsed + ' | 缓存: ' + d.pool.count + tcpTxt + ' | 国家: ' + (d.pool.countries || []).join(', ') + '\\n去重证书: ' + d.pool.blobCount + ' 条 | 更新: ' + fmtTime(d.pool.updatedAt) + lrTxt;
       var pc = $('previewChips'); pc.textContent = '';
       (d.pool.preview || []).forEach(function(n){
         var c = document.createElement('span'); c.className = 'chip'; if (n.pinned) c.style.borderColor = 'rgba(245,158,11,0.5)';

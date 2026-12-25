@@ -170,6 +170,60 @@ jobs:
           }), env, ctx);
           assert.equal(badUpload.status, 400);
 
+          // 9. MASQUE h3 standard 模式不再重复输出顶层 congestion-controller
+          const masqueBlocks = stdMinYaml.split(/\n  - name: /).filter((b) => b.includes('type: masque') && b.includes('network: quic'));
+          assert.ok(masqueBlocks.length > 0, 'expected MASQUE quic nodes');
+          for (const mb of masqueBlocks) {
+            const ccMatches = mb.match(/congestion-controller:/g) || [];
+            assert.equal(ccMatches.length, 1, 'duplicate congestion-controller in MASQUE quic block');
+          }
+
+          // 10. 单端 /api/logout 不递增 sessionVersion
+          const verBeforeLogout = store.get('wg:auth:sessionVer:v1') || '1';
+          const logoutRes = await worker.fetch(new Request('https://ci.example.com/api/logout', { method: 'POST', headers: { Origin: 'https://ci.example.com' } }), env, ctx);
+          assert.equal(logoutRes.status, 200);
+          assert.equal(store.get('wg:auth:sessionVer:v1') || '1', verBeforeLogout);
+
+          // 11. 显式降级信号：ban-fallback / stale-pool / warp-only
+          const banAllStore = new Map(store);
+          banAllStore.set('wg:cfg:banList:v1', JSON.stringify(['203.0.113.10:443', '203.0.113.20:443', '203.0.113.30:443', '203.0.113.40:443']));
+          const banAllEnv = {
+            ...env,
+            KV: {
+              async get(k, t) { const v = banAllStore.get(k) ?? null; return v && t === 'json' ? JSON.parse(v) : v; },
+              async put(k, v) { banAllStore.set(k, v); },
+              async delete(k) { banAllStore.delete(k); },
+            },
+          };
+          const bfRes = await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), banAllEnv, ctx);
+          assert.equal(bfRes.status, 200);
+          assert.ok((bfRes.headers.get('x-warpgate-degraded') || '').includes('ban-fallback'));
+
+          const staleStore = new Map(store);
+          staleStore.set('wg:gate:pool:v1', JSON.stringify({ ...pool, ts: Date.now() - 13 * 3600 * 1000 }));
+          const staleEnv = {
+            ...env,
+            KV: {
+              async get(k, t) { const v = staleStore.get(k) ?? null; return v && t === 'json' ? JSON.parse(v) : v; },
+              async put(k, v) { staleStore.set(k, v); },
+              async delete(k) { staleStore.delete(k); },
+            },
+          };
+          const stRes = await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), staleEnv, ctx);
+          assert.equal(stRes.status, 200);
+          assert.ok((stRes.headers.get('x-warpgate-degraded') || '').includes('stale-pool'));
+
+          // 12. handleImport 非法凭证拒绝
+          const badImp = await worker.fetch(new Request('https://ci.example.com/api/keys/import', {
+            method: 'POST', headers: authHdr,
+            body: JSON.stringify({ wg: { privateKey: 'bad', peerPublicKey: 'bad', ipv4: 'not-ip' } }),
+          }), env, ctx);
+          assert.equal(badImp.status, 400);
+
+          // 13. /health 返回 lastRefresh 字段
+          const healthJson = await (await worker.fetch(new Request('https://ci.example.com/health'), env, ctx)).json();
+          assert.ok('lastRefresh' in healthJson);
+
           console.log('All WarpGate v1.3.0 assertions passed!');
           EOF
           node ./.ci-test.mjs
