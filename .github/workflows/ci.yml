@@ -224,6 +224,101 @@ jobs:
           const healthJson = await (await worker.fetch(new Request('https://ci.example.com/health'), env, ctx)).json();
           assert.ok('lastRefresh' in healthJson);
 
+          // 14. WARP-only 降级（空池 + 上游异常 + 记录 REFRESH_META）
+          const origFetch = globalThis.fetch;
+          try {
+            globalThis.fetch = async () => { throw new Error('ci upstream down'); };
+            const woStore = new Map([
+              ['wg:auth:subToken', token],
+              ['wg:warp:wg:v1', store.get('wg:warp:wg:v1')],
+              ['wg:warp:masque:v1', store.get('wg:warp:masque:v1')],
+            ]);
+            const woEnv = {
+              ...env,
+              KV: {
+                async get(k, t) { const v = woStore.get(k) ?? null; return v && t === 'json' ? JSON.parse(v) : v; },
+                async put(k, v) { woStore.set(k, v); },
+                async delete(k) { woStore.delete(k); },
+              },
+            };
+            const woRes = await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), woEnv, ctx);
+            assert.equal(woRes.status, 200);
+            assert.equal(woRes.headers.get('x-warpgate-degraded'), 'warp-only');
+            const woYaml = await woRes.text();
+            assert.ok((woYaml.includes('type: wireguard') || woYaml.includes('type: masque')) && !woYaml.includes('type: openvpn'));
+            const meta = JSON.parse(woStore.get('wg:obs:refreshMeta:v1') || '{}');
+            assert.equal(meta.ok, false);
+            assert.equal(meta.stage, 'fetch');
+
+            // 15. 流式 CSV 跨 chunk 分片换行 + 引号字段 + 拉黑提前过滤 + 置顶低分节点保留
+            const makeOvpnB64 = (ip) => Buffer.from(`remote ${ip} 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n${certPem}\n</ca>\n<cert>\n${certPem}\n</cert>\n<key>\n${keyPem}\n</key>\n`).toString('base64');
+            const csvLines = [
+              '*vpn_servers',
+              '#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64',
+              `quoted-jp,198.51.100.10,950000,30,200000000,"Japan, East",JP,5,172800000,100,1000,2wk,op,"fast, stable",${makeOvpnB64('198.51.100.10')}`,
+              `banned-hi,198.51.100.11,990000,20,300000000,Japan,JP,2,172800000,100,1000,2wk,op,ban,${makeOvpnB64('198.51.100.11')}`,
+              `pinned-lo,198.51.100.12,100,250,500000,United States,US,50,100000,10,100,2wk,op,pin,${makeOvpnB64('198.51.100.12')}`,
+            ];
+            for (let i = 0; i < 70; i++) {
+              const ip = `203.0.113.${50 + i}`;
+              csvLines.push(`filler-${i},${ip},${500000 + i * 1000},40,120000000,Korea,KR,10,86400000,50,500,2wk,op,ok,${makeOvpnB64(ip)}`);
+            }
+            const csvBytes = new TextEncoder().encode(csvLines.join('\r\n'));
+            const chunkSize = 37;
+            globalThis.fetch = async () => new Response(new ReadableStream({
+              start(ctrl) {
+                for (let off = 0; off < csvBytes.length; off += chunkSize) {
+                  ctrl.enqueue(csvBytes.subarray(off, off + chunkSize));
+                }
+                ctrl.close();
+              },
+            }), { status: 200, headers: { 'content-type': 'text/plain' } });
+
+            const csvStore = new Map([
+              ['wg:cfg:banList:v1', JSON.stringify(['198.51.100.11'])],
+              ['wg:cfg:pinList:v1', JSON.stringify(['198.51.100.12'])],
+            ]);
+            const csvEnv = {
+              ...env,
+              KV: {
+                async get(k, t) { const v = csvStore.get(k) ?? null; return v && t === 'json' ? JSON.parse(v) : v; },
+                async put(k, v) { csvStore.set(k, v); },
+                async delete(k) { csvStore.delete(k); },
+              },
+            };
+            const rfRes = await worker.fetch(new Request('https://ci.example.com/api/pool/refresh', { method: 'POST', headers: authHdr }), csvEnv, ctx);
+            assert.equal(rfRes.status, 200);
+            const savedPool = JSON.parse(csvStore.get('wg:gate:pool:v1') || '{}');
+            assert.equal(savedPool.totalParsed, 73);
+            assert.ok(savedPool.decodedCount > 0);
+            assert.ok(savedPool.nodes.some((n) => n.server === '198.51.100.12'), 'pinned low-score node must be preserved');
+            assert.ok(!savedPool.nodes.some((n) => n.server === '198.51.100.11'), 'banned node must be filtered');
+            assert.ok(savedPool.nodes.some((n) => n.server === '198.51.100.10'), 'quoted CSV row must be parsed');
+          } finally {
+            globalThis.fetch = origFetch;
+          }
+
+          // 16. email() 入站指令鉴权（错误发件人 / 缺 DMARC 拒绝，合法发件人 + dmarc=pass 通过）
+          const sentMails = [];
+          const mailEnv = {
+            ...env,
+            ALERT_FROM: 'bot@example.com',
+            ALERT_TO: 'owner@example.com',
+            EMAIL: { async send(m) { sentMails.push(m); return { messageId: 'ci-mail-1' }; } },
+          };
+          const runEmail = async (from, authHeader, subject) => {
+            const pending = [];
+            await worker.email({ from, headers: new Headers({ 'authentication-results': authHeader, subject }) }, mailEnv, { waitUntil(p) { pending.push(p); } });
+            await Promise.all(pending);
+          };
+          await runEmail('evil@example.com', 'dmarc=pass', 'status');
+          assert.equal(sentMails.length, 0);
+          await runEmail('owner@example.com', 'spf=pass', 'status');
+          assert.equal(sentMails.length, 0);
+          await runEmail('owner@example.com', 'dmarc=pass', 'status');
+          assert.equal(sentMails.length, 1);
+          assert.ok(sentMails[0].subject.includes('状态回复'));
+
           console.log('All WarpGate v1.3.0 assertions passed!');
           EOF
           node ./.ci-test.mjs
