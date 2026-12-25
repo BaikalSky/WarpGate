@@ -79,6 +79,12 @@ const MAX_STORED_CANDIDATES = 48;
 const TCP_PROBE_LIMIT = 28;
 const TCP_PROBE_CONCURRENCY = 4;
 const TCP_PROBE_TIMEOUT_MS = 2500;
+const TCP_PROBE_EARLY_STOP = 16;
+const TCP_REUSE_MS = 6 * 3600 * 1000;
+const MAX_PRE_CANDIDATES = 64;
+const MAX_PRE_PER_CC = 10;
+const CFG_CACHE_TTL_MS = 60 * 1000;
+const WEEKLY_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_BANS = 200;
 const MAX_PINS = 24;
 const MIN_ADMIN_LEN = 8;
@@ -122,6 +128,13 @@ const HTML_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'uns
 
 const PENDING = { wg: null, masque: null, refresh: null };
 let PUBLIC_STATS_CACHE = { ts: 0, data: null };
+const CFG_CACHE = { settings: new Map(), lists: new Map() };
+const WEEKLY_COOLDOWN = { alerts: 0, subTicks: 0 };
+function invalidateCfgCache(key) {
+  if (!key || key === 'settings') CFG_CACHE.settings.clear();
+  if (!key) CFG_CACHE.lists.clear();
+  else if (key !== 'settings') CFG_CACHE.lists.delete(key);
+}
 
 /* ============================================================================
  *  统一内核层（17 个共享纯函数，同时驱动后端订阅核心与前台小游戏）
@@ -320,6 +333,11 @@ async function getPublicStatsCached(env) {
   catch (e) { console.error('[WarpGate publicStats]', e?.message || e); return PUBLIC_STATS_CACHE.data || null; }
 }
 async function bumpWeekly(env, field) {
+  if (field === 'alerts' || field === 'subTicks') {
+    const now = Date.now();
+    if (now - (WEEKLY_COOLDOWN[field] || 0) < WEEKLY_ALERT_COOLDOWN_MS) return;
+    WEEKLY_COOLDOWN[field] = now;
+  }
   try {
     const cur = (await env.KV.get(KV_KEYS.WEEKLY, 'json')) || { since: new Date().toISOString(), refreshOk: 0, refreshFail: 0, alerts: 0, subTicks: 0 };
     cur[field] = (Number(cur[field]) || 0) + 1;
@@ -423,11 +441,13 @@ export default {
           const current = await getSettings(env, url.hostname);
           const settings = sanitizeSettings({ ...body, seedEpoch: current.seedEpoch }, url.hostname);
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(settings));
+          invalidateCfgCache('settings');
           return jsonResp({ ok: true, settings });
         }
         if (path === '/api/seed/rotate' && method === 'POST') {
           const current = await getSettings(env, url.hostname), next = { ...current, seedEpoch: current.seedEpoch + 1 };
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(next));
+          invalidateCfgCache('settings');
           return jsonResp({ ok: true, seedEpoch: next.seedEpoch, settings: next });
         }
         if (path === '/api/token/reset' && method === 'POST') {
@@ -518,6 +538,7 @@ export default {
         } else if (cmd === 'rotate') {
           const cur = await getSettings(env, ''), next = { ...cur, seedEpoch: cur.seedEpoch + 1 };
           await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(next));
+          invalidateCfgCache('settings');
           await sendMail(env, { subject: `[${APP_NAME}] WARP 批次已切换 #${next.seedEpoch}`, text: `新批次 #${next.seedEpoch} 已生效。` });
         } else if (cmd === 'backup') {
           await sendBackupEmail(env, '', '邮件指令触发周报与备份');
@@ -696,7 +717,14 @@ function isNodeInSet(node, set) {
   if (!set || !set.size) return false;
   return set.has(`${node.server}:${node.port}`.toLowerCase()) || set.has(String(node.server || '').toLowerCase()) || Boolean(node.hostName && set.has(String(node.hostName).toLowerCase()));
 }
-async function getList(env, key) { const raw = await env.KV.get(key, 'json'); return Array.isArray(raw) ? raw.map(normalizeListEntry).filter(Boolean) : []; }
+async function getList(env, key) {
+  const now = Date.now(), cached = CFG_CACHE.lists.get(key);
+  if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data.slice();
+  const raw = await env.KV.get(key, 'json');
+  const data = Array.isArray(raw) ? raw.map(normalizeListEntry).filter(Boolean) : [];
+  CFG_CACHE.lists.set(key, { ts: now, data });
+  return data.slice();
+}
 async function handleListMutate(request, env, kvKey, respField, maxLen, op) {
   const body = await safeJson(request);
   const entry = normalizeListEntry(body?.entry);
@@ -709,6 +737,7 @@ async function handleListMutate(request, env, kvKey, respField, maxLen, op) {
     }
   } else { list = list.filter((x) => x !== entry); }
   await env.KV.put(kvKey, JSON.stringify(list));
+  invalidateCfgCache(kvKey);
   return jsonResp({ ok: true, [respField]: list });
 }
 
@@ -766,21 +795,43 @@ async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
   finally { if (timer) clearTimeout(timer); if (socket) { try { socket.close().catch(() => { }); } catch { } } }
 }
 
-async function probePoolTcp(nodes) {
+async function probePoolTcp(nodes, prevPool) {
   const connectFn = await loadSocketConnect();
   if (!connectFn) return { nodes, probed: 0, alive: 0, skipped: true };
-  const tcpTargets = selectBalancedNodes(nodes, DEFAULT_PREF_CCS, TCP_PROBE_LIMIT, 'tcp');
-  let probed = 0, alive = 0;
-  for (let i = 0; i < tcpTargets.length; i += TCP_PROBE_CONCURRENCY) {
-    const batch = tcpTargets.slice(i, i + TCP_PROBE_CONCURRENCY);
+  const prevFresh = Boolean(prevPool?.ts && (Date.now() - prevPool.ts < TCP_REUSE_MS));
+  const prevAlive = new Map();
+  if (prevFresh && Array.isArray(prevPool.nodes)) {
+    for (const pn of prevPool.nodes) {
+      if (pn.tcpOk === true && pn.proto === 'tcp') prevAlive.set(`${pn.server}:${pn.port}`, pn.tcpRttMs);
+    }
+  }
+  const tcpCandidates = selectBalancedNodes(nodes, DEFAULT_PREF_CCS, TCP_PROBE_LIMIT, 'tcp');
+  const toProbe = [], aliveCcs = new Set();
+  let reused = 0, alive = 0;
+  for (const n of tcpCandidates) {
+    const k = `${n.server}:${n.port}`;
+    if (prevAlive.has(k)) {
+      n.tcpOk = true; n.tcpRttMs = prevAlive.get(k); n.rank = scoreNode(n);
+      reused++; alive++; aliveCcs.add(n.cc);
+    } else {
+      toProbe.push(n);
+    }
+  }
+  let probed = 0;
+  const ccTarget = Math.min(4, new Set(tcpCandidates.map((n) => n.cc)).size);
+  for (let i = 0; i < toProbe.length; i += TCP_PROBE_CONCURRENCY) {
+    if (alive >= TCP_PROBE_EARLY_STOP && aliveCcs.size >= ccTarget) break;
+    const batch = toProbe.slice(i, i + TCP_PROBE_CONCURRENCY);
     const results = await Promise.all(batch.map((n) => probeTcpOne(connectFn, n.server, n.port, Boolean(n.taRef || n.tcRef || n.tcv2Ref))));
     for (let j = 0; j < batch.length; j++) {
       const r = results[j]; if (r.tcpOk === null) continue;
-      probed++; batch[j].tcpOk = r.tcpOk; batch[j].tcpRttMs = r.tcpRttMs; if (r.tcpOk) alive++; batch[j].rank = scoreNode(batch[j]);
+      probed++; batch[j].tcpOk = r.tcpOk; batch[j].tcpRttMs = r.tcpRttMs;
+      if (r.tcpOk) { alive++; aliveCcs.add(batch[j].cc); }
+      batch[j].rank = scoreNode(batch[j]);
     }
   }
   const filtered = nodes.filter((n) => n.tcpOk !== false);
-  return { nodes: filtered.length >= 8 ? filtered : nodes, probed, alive, skipped: false };
+  return { nodes: filtered.length >= 8 ? filtered : nodes, probed: probed + reused, alive, skipped: false };
 }
 
 function buildPublicStats(pool) {
@@ -804,7 +855,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS)
   try { return await fetch(url, { ...options, signal: ctrl.signal }); } finally { clearTimeout(timer); }
 }
 
-async function fetchCsvWithRetry(sources) {
+async function fetchAndSelectCsvCandidates(sources, banSet, pinSet) {
   let lastErr = 'no sources';
   for (const src of sources) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -813,10 +864,127 @@ async function fetchCsvWithRetry(sources) {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const cl = parseInt(res.headers.get('content-length') || '0', 10);
         if (cl > MAX_CSV_BYTES) throw new Error('CSV 体积异常超出 8MB 上限');
-        const text = await res.text();
-        if (text.length > MAX_CSV_BYTES) throw new Error('CSV 实际体积超出 8MB 上限');
-        if (!text || !text.includes('OpenVPN_ConfigData_Base64') || text.trim().startsWith('<')) throw new Error('非有效 CSV');
-        return { csv: text, source: src };
+
+        const seenIps = new Set(), topCandidates = [], ccCounts = Object.create(null);
+        let totalParsed = 0, totalBytes = 0, validHeader = false, checkedStart = false;
+
+        const insertCandidate = (item, pinned) => {
+          const cc = item.cc;
+          if (!pinned) {
+            if ((ccCounts[cc] || 0) >= MAX_PRE_PER_CC) {
+              // 同国已满上限：仅替换同国最低分非置顶项
+              let minIdx = -1, minRank = item.preRank;
+              for (let i = 0; i < topCandidates.length; i++) {
+                const c = topCandidates[i];
+                if (!c.pinned && c.cc === cc && c.preRank < minRank) { minRank = c.preRank; minIdx = i; }
+              }
+              if (minIdx !== -1) topCandidates[minIdx] = item;
+              return;
+            }
+          }
+          if (topCandidates.length < MAX_PRE_CANDIDATES) {
+            topCandidates.push(item);
+            if (!pinned) ccCounts[cc] = (ccCounts[cc] || 0) + 1;
+            return;
+          }
+          let minIdx = -1, minRank = pinned ? Infinity : item.preRank;
+          for (let i = 0; i < topCandidates.length; i++) {
+            const c = topCandidates[i];
+            if (!c.pinned && c.preRank < minRank) { minRank = c.preRank; minIdx = i; }
+          }
+          if (minIdx !== -1) {
+            const dropped = topCandidates[minIdx];
+            if (!dropped.pinned) ccCounts[dropped.cc] = Math.max(0, (ccCounts[dropped.cc] || 1) - 1);
+            topCandidates[minIdx] = item;
+            if (!pinned) ccCounts[cc] = (ccCounts[cc] || 0) + 1;
+          }
+        };
+
+        const processLine = (rawLine) => {
+          const line = rawLine.trim();
+          if (!line) return;
+          if (!checkedStart) {
+            checkedStart = true;
+            if (line.startsWith('<')) throw new Error('非有效 CSV');
+          }
+          if (line.includes('OpenVPN_ConfigData_Base64')) { validHeader = true; return; }
+          if (line[0] === '*' || line[0] === '#') return;
+          totalParsed++;
+
+          const lastComma = line.lastIndexOf(',');
+          if (lastComma === -1) return;
+          const b64 = line.slice(lastComma + 1).trim();
+          if (b64.length < 100) return;
+
+          const meta = line.slice(0, lastComma);
+          const cols = meta.indexOf('"') === -1 ? meta.split(',') : parseCsvLine(meta);
+          if (cols.length < 9) return;
+
+          const hostName = cols[0].trim();
+          const ip = cols[1].trim();
+          if (!ip || seenIps.has(ip) || isPrivateOrLocalServer(ip)) return;
+
+          const ipLow = ip.toLowerCase(), hostLow = hostName.toLowerCase();
+          if (banSet && banSet.size && (banSet.has(ipLow) || (hostLow && banSet.has(hostLow)))) return;
+          const pinned = Boolean(pinSet && pinSet.size && (pinSet.has(ipLow) || (hostLow && pinSet.has(hostLow))));
+
+          const score = parseInt(cols[2], 10) || 0;
+          const pingMs = parseInt(cols[3], 10);
+          const speedBps = parseInt(cols[4], 10) || 0;
+          const rawCc = (cols[6]?.trim() || 'XX').toUpperCase();
+          const sessions = parseInt(cols[7], 10) || 0;
+          const uptimeMs = parseInt(cols[8], 10) || 0;
+          const speedMbps = Math.round((speedBps / 1000000) * 10) / 10;
+          const uptimeHours = Math.round((uptimeMs / 3600000) * 10) / 10;
+
+          if (!pinned && speedMbps < 2 && score < 100000) return;
+          seenIps.add(ip);
+
+          const preItem = {
+            hostName, ip, score, cc: /^[A-Z]{2}$/.test(rawCc) ? rawCc : 'XX',
+            pingMs: Number.isFinite(pingMs) && pingMs > 0 ? pingMs : 250,
+            speedMbps, sessions, uptimeHours, b64, pinned,
+          };
+          preItem.preRank = scoreNode(preItem);
+          insertCandidate(preItem, pinned);
+        };
+
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let remainder = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_CSV_BYTES) {
+              try { await reader.cancel(); } catch { }
+              throw new Error('CSV 实际体积超出 8MB 上限');
+            }
+            const chunk = remainder + decoder.decode(value, { stream: true });
+            let start = 0, nl;
+            while ((nl = chunk.indexOf('\n', start)) !== -1) {
+              processLine(chunk.slice(start, nl));
+              start = nl + 1;
+            }
+            remainder = chunk.slice(start);
+          }
+          remainder += decoder.decode();
+          if (remainder) processLine(remainder);
+        } else {
+          const text = await res.text();
+          if (text.length > MAX_CSV_BYTES) throw new Error('CSV 实际体积超出 8MB 上限');
+          let start = 0, nl;
+          while ((nl = text.indexOf('\n', start)) !== -1) {
+            processLine(text.slice(start, nl));
+            start = nl + 1;
+          }
+          if (start < text.length) processLine(text.slice(start));
+        }
+
+        if (!validHeader) throw new Error('非有效 CSV');
+        topCandidates.sort((a, b) => (b.pinned - a.pinned) || ((b.preRank || 0) - (a.preRank || 0)));
+        return { topCandidates, totalParsed, source: src };
       } catch (e) { lastErr = `${src} (#${attempt + 1}): ${e.message}`; if (attempt === 0) await new Promise((r) => setTimeout(r, 1200)); }
     }
   }
@@ -825,66 +993,11 @@ async function fetchCsvWithRetry(sources) {
 
 async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
   const extra = String(env?.VPNGATE_MIRROR_URL || '').split(/[,\s]+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s));
-  const { csv, source } = await fetchCsvWithRetry([VPNGATE_API, ...extra]);
+  const { topCandidates, totalParsed, source } = await fetchAndSelectCsvCandidates([VPNGATE_API, ...extra], banSet, pinSet);
+  if (!topCandidates.length) throw new Error('未能从 VPN Gate 解析出有效候选节点');
   const prevSeen = {}; for (const pn of (prevPool?.nodes || [])) prevSeen[`${pn.server}:${pn.port}:${pn.proto}`] = Number(pn.seenCount) || 1;
-  // 第一阶段：游标扫描 + 纯明文快速初筛（零 base64 解码、零正则、零内存暴增）
-  const preCandidates = [];
-  const seenIps = new Set();
-  let cursor = 0;
-  let totalParsed = 0;
-  const len = csv.length;
 
-  while (cursor < len) {
-    let nextNewline = csv.indexOf('\n', cursor);
-    if (nextNewline === -1) nextNewline = len;
-    let line = csv.slice(cursor, nextNewline).trim();
-    cursor = nextNewline + 1;
-
-    if (!line || line[0] === '*' || line[0] === '#') continue;
-    totalParsed++;
-
-    // 快速定位最后一个逗号（后面是巨大的 Base64，前面是明文元数据）
-    const lastComma = line.lastIndexOf(',');
-    if (lastComma === -1) continue;
-    const b64 = line.slice(lastComma + 1).trim();
-    if (b64.length < 100) continue;
-
-    const cols = parseCsvLine(line.slice(0, lastComma));
-    if (cols.length < 9) continue;
-
-    const hostName = cols[0].trim();
-    const ip = cols[1].trim();
-    if (!ip || seenIps.has(ip) || isPrivateOrLocalServer(ip)) continue;
-
-    const score = parseInt(cols[2], 10) || 0;
-    const pingMs = parseInt(cols[3], 10);
-    const speedBps = parseInt(cols[4], 10) || 0;
-    const rawCc = (cols[6]?.trim() || 'XX').toUpperCase();
-    const sessions = parseInt(cols[7], 10) || 0;
-    const uptimeMs = parseInt(cols[8], 10) || 0;
-    const speedMbps = Math.round((speedBps / 1000000) * 10) / 10;
-    const uptimeHours = Math.round((uptimeMs / 3600000) * 10) / 10;
-
-    // 极速低质量过滤
-    if (speedMbps < 2 && score < 100000) continue;
-    seenIps.add(ip);
-
-    const preItem = {
-      hostName, ip, score, cc: /^[A-Z]{2}$/.test(rawCc) ? rawCc : 'XX',
-      pingMs: Number.isFinite(pingMs) && pingMs > 0 ? pingMs : 250,
-      speedMbps, sessions, uptimeHours, b64,
-    };
-    preItem.preRank = scoreNode(preItem);
-    preCandidates.push(preItem);
-  }
-
-  if (!preCandidates.length) throw new Error('未能从 VPN Gate 解析出有效候选节点');
-
-  // 按国家和评分初选出 Top 64，避免为无用节点解码 Base64
-  preCandidates.sort((a, b) => (b.preRank || 0) - (a.preRank || 0));
-  const topCandidates = preCandidates.slice(0, 64);
-
-  // 第二阶段：仅对精选出的 Top 候选节点执行 Base64 解码与快速标签提取
+  // 第二阶段：仅对流式 Top-K 精选候选节点执行 Base64 解码与快速标签提取
   const blobs = {}, blobMemo = new Map(), rawNodes = [], seenEndpoints = new Set();
   for (const item of topCandidates) {
     let ovpnText = '';
@@ -936,7 +1049,7 @@ async function refreshPool(env, opts = {}) {
       const banSet = new Set(bans), pinSet = new Set(pins);
       try {
         const pool = await fetchAndParseVpnGate(env, prevPool, banSet, pinSet);
-        const probed = skipProbe ? { nodes: pool.nodes, probed: 0, alive: 0, skipped: true } : await probePoolTcp(pool.nodes);
+        const probed = skipProbe ? { nodes: pool.nodes, probed: 0, alive: 0, skipped: true } : await probePoolTcp(pool.nodes, prevPool);
         pool.nodes = applyPinsFirst(probed.nodes, pinSet, MAX_STORED_CANDIDATES, DEFAULT_PREF_CCS, 'all');
         pool.countries = [...new Set(pool.nodes.map((n) => n.cc))].sort();
         pool.tcpProbed = probed.probed; pool.tcpAlive = probed.alive; pool.tcpSkipped = probed.skipped;
@@ -946,7 +1059,8 @@ async function refreshPool(env, opts = {}) {
         const stats = buildPublicStats(pool);
         await Promise.all([env.KV.put(KV_KEYS.POOL, JSON.stringify(pool)), env.KV.put(KV_KEYS.PUBLIC_STATS, JSON.stringify(stats)), env.KV.delete(KV_KEYS.REFRESH_BACKOFF)]);
         PUBLIC_STATS_CACHE = { ts: Date.now(), data: sanitizePublicStatsForView(stats) };
-        if (pool.nodes.length >= 6 && (probed.skipped || probed.alive >= Math.min(6, probed.probed))) await env.KV.put(KV_KEYS.LAST_GOOD, JSON.stringify(pool));
+        const shouldSaveLastGood = pool.nodes.length >= 6 && (probed.skipped || probed.alive >= Math.min(6, probed.probed)) && (!prevPool?.ts || Date.now() - prevPool.ts >= TCP_REUSE_MS || pool.nodes.length >= (prevPool.nodes?.length || 0));
+        if (shouldSaveLastGood) await env.KV.put(KV_KEYS.LAST_GOOD, JSON.stringify(pool));
         await bumpWeekly(env, 'refreshOk');
         return pool;
       } catch (e) {
@@ -1161,10 +1275,10 @@ async function handleImport(request, env, selfHost) {
   const imported = [];
   if (data.wg !== undefined && data.wg !== null) { if (!isValidWgCred(data.wg)) return jsonResp({ error: 'WireGuard 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.WG, JSON.stringify(data.wg)); imported.push('wg'); }
   if (data.masque !== undefined && data.masque !== null) { const cleanMq = { ...data.masque, privateKey: ensureSec1P256(data.masque.privateKey), peerPublicKey: normalizePemKey(data.masque.peerPublicKey) }; if (!isValidMasqueCred(cleanMq)) return jsonResp({ error: 'MASQUE 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(cleanMq)); imported.push('masque'); }
-  if (data.settings && typeof data.settings === 'object') { await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(data.settings, selfHost))); imported.push('settings'); }
+  if (data.settings && typeof data.settings === 'object') { await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(data.settings, selfHost))); invalidateCfgCache('settings'); imported.push('settings'); }
   if (typeof data.subToken === 'string' && /^[a-f0-9]{16,64}$/i.test(data.subToken)) { await env.KV.put(KV_KEYS.SUB_TOKEN, data.subToken); imported.push('subToken'); }
-  if (Array.isArray(data.bans)) { await env.KV.put(KV_KEYS.BAN_LIST, JSON.stringify([...new Set(data.bans.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_BANS))); imported.push('bans'); }
-  if (Array.isArray(data.pins)) { await env.KV.put(KV_KEYS.PIN_LIST, JSON.stringify([...new Set(data.pins.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_PINS))); imported.push('pins'); }
+  if (Array.isArray(data.bans)) { await env.KV.put(KV_KEYS.BAN_LIST, JSON.stringify([...new Set(data.bans.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_BANS))); invalidateCfgCache(KV_KEYS.BAN_LIST); imported.push('bans'); }
+  if (Array.isArray(data.pins)) { await env.KV.put(KV_KEYS.PIN_LIST, JSON.stringify([...new Set(data.pins.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_PINS))); invalidateCfgCache(KV_KEYS.PIN_LIST); imported.push('pins'); }
   if (!imported.length) return jsonResp({ error: '未检测到有效导入字段' }, 400);
   return jsonResp({ ok: true, imported });
 }
@@ -1207,7 +1321,13 @@ function sanitizeProbeUrl(raw, selfHost) {
 }
 async function getOrCreateSubToken(env) { let t = await env.KV.get(KV_KEYS.SUB_TOKEN); if (!t) t = await resetSubToken(env); return t; }
 async function resetSubToken(env) { const t = bytesToHex(crypto.getRandomValues(new Uint8Array(24))); await env.KV.put(KV_KEYS.SUB_TOKEN, t); return t; }
-async function getSettings(env, selfHost) { return sanitizeSettings((await env.KV.get(KV_KEYS.SETTINGS, 'json')) || {}, selfHost); }
+async function getSettings(env, selfHost) {
+  const key = String(selfHost || ''), now = Date.now(), cached = CFG_CACHE.settings.get(key);
+  if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data;
+  const data = sanitizeSettings((await env.KV.get(KV_KEYS.SETTINGS, 'json')) || {}, selfHost);
+  CFG_CACHE.settings.set(key, { ts: now, data });
+  return data;
+}
 
 /* ========================= 订阅编译、降级兜底与脱敏结构预览 ========================= */
 
@@ -1264,15 +1384,13 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   const warpNodes = [];
   if (wgReady && wgCount > 0) {
     const wgSlots = pickStratifiedWgSlots(WG_CIDRS, WG_PORTS_PRIORITY, WG_PORTS_SECONDARY, wgCount, rng);
-    const awgOpts = awgMode === 'off'
-      ? []
-      : await Promise.all(wgSlots.map(async (ep) => {
-        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${wg.privateKey}|${ep.host}:${ep.port}|${awgMode}`));
-        return computeAwgParams(new Uint8Array(buf), awgMode);
-      }));
     for (let i = 0; i < wgSlots.length; i++) {
       const ep = wgSlots[i];
-      const awgOpt = awgMode === 'off' ? null : awgOpts[i];
+      let awgOpt = null;
+      if (awgMode !== 'off') {
+        const awgRng = mulberry32(fnv1a32(`${wg.privateKey}|${ep.host}:${ep.port}|${awgMode}`));
+        awgOpt = computeAwgParams([Math.floor(awgRng() * 256), Math.floor(awgRng() * 256), Math.floor(awgRng() * 256)], awgMode);
+      }
       warpNodes.push({ proto: 'awg', name: `WARP-AWG-${ep.host.split('.').slice(-2).join('.')}-${ep.port}`, server: ep.host, port: ep.port, privateKey: wg.privateKey, peerPublicKey: wg.peerPublicKey, ipv4: wg.ipv4, ipv6: wg.ipv6, reserved: Array.isArray(wg.reserved) && wg.reserved.length === 3 ? wg.reserved : [0, 0, 0], awgOpt });
     }
   }
@@ -1393,15 +1511,22 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
       proxyLines.push(`  - name: ${yq(n.name)}`, `    type: masque`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    ip: ${yq(`${n.ipv4}/32`)}`, `    ipv6: ${yq(`${n.ipv6}/128`)}`, `    mtu: 1280`, `    udp: true`, `    sni: ${yq(n.sni)}`, `    network: ${n.network === 'h3' ? 'quic' : n.network}`, `    handshake-timeout: 10`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`, ...(n.network === 'h3' ? [`    congestion-controller: bbr`, `    bbr-profile: standard`] : [])] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
     }
   }
-  const ccCounter = {}, byCc = {}, gateNames = [];
+  const ccCounter = {}, byCc = {}, gateNames = [], pemCache = new Map();
+  const yamlPemRef = (keyName, ref) => {
+    if (!ref || !blobs[ref]) return [];
+    const cacheKey = keyName + ':' + ref;
+    let lines = pemCache.get(cacheKey);
+    if (!lines) { lines = yamlPem(keyName, blobs[ref]); pemCache.set(cacheKey, lines); }
+    return lines;
+  };
   for (const n of gateNodes) {
     ccCounter[n.cc] = (ccCounter[n.cc] || 0) + 1;
     const name = uniq(`${ccFlag(n.cc)} ${n.cc}-${ccCounter[n.cc]}-${n.proto.toUpperCase()}-${Math.round(n.speedMbps)}M`);
     gateNames.push(name); if (!byCc[n.cc]) byCc[n.cc] = []; byCc[n.cc].push(name);
-    proxyLines.push(`  - name: ${yq(name)}`, `    type: openvpn`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    proto: ${n.proto}`, ...yamlPem('ca', blobs[n.caRef]), ...yamlPem('cert', blobs[n.certRef]), ...yamlPem('key', blobs[n.keyRef]));
-    if (n.tcRef && blobs[n.tcRef]) proxyLines.push(...yamlPem('tls-crypt', blobs[n.tcRef]));
-    else if (n.tcv2Ref && blobs[n.tcv2Ref]) proxyLines.push(...yamlPem('tls-crypt-v2', blobs[n.tcv2Ref]));
-    else if (n.taRef && blobs[n.taRef]) { proxyLines.push(...yamlPem('tls-auth', blobs[n.taRef])); if (n.keyDirection === '0' || n.keyDirection === '1') proxyLines.push(`    key-direction: ${yq(n.keyDirection)}`); }
+    proxyLines.push(`  - name: ${yq(name)}`, `    type: openvpn`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    proto: ${n.proto}`, ...yamlPemRef('ca', n.caRef), ...yamlPemRef('cert', n.certRef), ...yamlPemRef('key', n.keyRef));
+    if (n.tcRef && blobs[n.tcRef]) proxyLines.push(...yamlPemRef('tls-crypt', n.tcRef));
+    else if (n.tcv2Ref && blobs[n.tcv2Ref]) proxyLines.push(...yamlPemRef('tls-crypt-v2', n.tcv2Ref));
+    else if (n.taRef && blobs[n.taRef]) { proxyLines.push(...yamlPemRef('tls-auth', n.taRef)); if (n.keyDirection === '0' || n.keyDirection === '1') proxyLines.push(`    key-direction: ${yq(n.keyDirection)}`); }
     if (n.cipher) proxyLines.push(`    cipher: ${yq(n.cipher)}`);
     if (Array.isArray(n.dataCiphers) && n.dataCiphers.length) proxyLines.push(`    data-ciphers: [${n.dataCiphers.map(yq).join(', ')}]`);
     if (n.dataCiphersFallback) proxyLines.push(`    data-ciphers-fallback: ${yq(n.dataCiphersFallback)}`);
