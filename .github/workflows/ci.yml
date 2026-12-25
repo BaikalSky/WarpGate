@@ -201,6 +201,7 @@ jobs:
 
           const staleStore = new Map(store);
           staleStore.set('wg:gate:pool:v1', JSON.stringify({ ...pool, ts: Date.now() - 13 * 3600 * 1000 }));
+          staleStore.set('wg:gate:backoff:v1', '1');
           const staleEnv = {
             ...env,
             KV: {

@@ -130,7 +130,12 @@ const SEC_HEADERS = {
 };
 const HTML_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-const PENDING = { wg: null, masque: null, refresh: null };
+const PENDING_MAP = new WeakMap();
+function getPending(env) {
+  let p = PENDING_MAP.get(env.KV);
+  if (!p) { p = { wg: null, masque: null, refresh: null }; PENDING_MAP.set(env.KV, p); }
+  return p;
+}
 let PUBLIC_STATS_CACHE = { ts: 0, data: null };
 const CFG_CACHE = new WeakMap();
 const WEEKLY_COOLDOWN = { alerts: 0, subTicks: 0 };
@@ -676,9 +681,9 @@ async function registerMasque(env) {
   return cred;
 }
 async function handleWarpRegister(env, type) {
-  const result = {};
-  if (type === 'all' || type === 'wg') { if (!PENDING.wg) PENDING.wg = registerWireGuard(env).finally(() => { PENDING.wg = null; }); const wg = await PENDING.wg; await env.KV.put(KV_KEYS.WG, JSON.stringify(wg)); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
-  if (type === 'all' || type === 'masque') { if (!PENDING.masque) PENDING.masque = registerMasque(env).finally(() => { PENDING.masque = null; }); const mq = await PENDING.masque; await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(mq)); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
+  const result = {}, pending = getPending(env);
+  if (type === 'all' || type === 'wg') { if (!pending.wg) pending.wg = registerWireGuard(env).finally(() => { pending.wg = null; }); const wg = await pending.wg; await env.KV.put(KV_KEYS.WG, JSON.stringify(wg)); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
+  if (type === 'all' || type === 'masque') { if (!pending.masque) pending.masque = registerMasque(env).finally(() => { pending.masque = null; }); const mq = await pending.masque; await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(mq)); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
   return jsonResp({ ok: true, result });
 }
 
@@ -1075,9 +1080,9 @@ async function fetchAndParseVpnGate(env, prevPool, banSet, pinSet) {
  * @param {{ skipProbe?: boolean }} [opts]
  */
 async function refreshPool(env, opts = {}) {
-  const skipProbe = Boolean(opts.skipProbe);
-  if (!PENDING.refresh) {
-    PENDING.refresh = (async () => {
+  const skipProbe = Boolean(opts.skipProbe), pending = getPending(env);
+  if (!pending.refresh) {
+    pending.refresh = (async () => {
       const t0 = Date.now();
       let stage = 'fetch';
       const [prevPool, bans, pins] = await Promise.all([env.KV.get(KV_KEYS.POOL, 'json'), getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST)]);
@@ -1106,9 +1111,9 @@ async function refreshPool(env, opts = {}) {
         await Promise.all([env.KV.put(KV_KEYS.REFRESH_BACKOFF, '1', { expirationTtl: REFRESH_BACKOFF_SEC }).catch(() => { }), env.KV.put(KV_KEYS.REFRESH_META, JSON.stringify(meta)).catch(() => { }), bumpWeekly(env, 'refreshFail')]);
         throw e;
       }
-    })().finally(() => { PENDING.refresh = null; });
+    })().finally(() => { pending.refresh = null; });
   }
-  return await PENDING.refresh;
+  return await pending.refresh;
 }
 
 async function handlePoolUpload(request, env) {
