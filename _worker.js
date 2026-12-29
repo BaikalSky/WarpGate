@@ -37,11 +37,17 @@ const WG_PORTS_PRIORITY = [2408, 4500];
 const WG_PORTS_SECONDARY = [500, 1701];
 
 const MASQUE_IPS = ['162.159.198.1', '162.159.198.2', '162.159.199.1', '162.159.199.2', '162.159.197.1', '162.159.197.2', '162.159.192.1', '162.159.192.2'];
-const MASQUE_H2_CIDRS = ['162.159.198', '162.159.199', '162.159.197', '162.159.192'];
-const MASQUE_IPV6_PREFIXES = ['2606:4700:102::'];
+const MASQUE_H2_CIDRS = ['162.159.198', '162.159.199'];
+const MASQUE_IPV6_PREFIXES = ['2606:4700:103::', '2606:4700:104::'];
 const MASQUE_PORTS_PRIORITY = [443, 8443, 4443, 4500];
 const MASQUE_PORTS_SECONDARY = [500, 1701, 8095];
-const MASQUE_SNIS = ['consumer-masque.cloudflareclient.com'];
+const MASQUE_URI = 'https://cloudflareaccess.com';
+const MASQUE_SNIS = [
+  'www.temu.com', 'm.temu.com', 'app.temu.com', 'share.temu.com',
+  'us.temu.com', 'uk.temu.com', 'eu.temu.com', 'de.temu.com',
+  'fr.temu.com', 'jp.temu.com', 'kr.temu.com', 'sg.temu.com',
+  'ca.temu.com', 'au.temu.com', 'nl.temu.com', 'global.temu.com',
+];
 
 const KV_KEYS = {
   WG: 'wg:warp:wg:v1',
@@ -1423,15 +1429,19 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
       const mqSlots = pickStratifiedMasqueSlots(MASQUE_IPS, MASQUE_PORTS_PRIORITY, MASQUE_PORTS_SECONDARY, masqueCount, rng);
       for (const ep of mqSlots) {
         let host = ep.host;
-        // H2 (TCP)：前 2 个保底官方 .1/.2 基准入口，其余放开 .1–.254 随机且同批去重
-        if (net === 'h2' && usedH2Hosts.size >= 2) {
+        // H2 (TCP)：仅在 162.159.198/199.2–254 区段随机去重（避开实测易断的 .1）
+        if (net === 'h2') {
           const parts = ep.host.split('.');
-          const cidr = MASQUE_H2_CIDRS.includes(parts.slice(0, 3).join('.')) ? parts.slice(0, 3).join('.') : MASQUE_H2_CIDRS[randInt(0, MASQUE_H2_CIDRS.length - 1, rng)];
-          let oct = randInt(1, 254, rng);
-          while (usedH2Hosts.has(`${cidr}.${oct}`) && usedH2Hosts.size < MASQUE_H2_CIDRS.length * 254) oct = (oct % 254) + 1;
-          host = `${cidr}.${oct}`;
+          const baseCidr = MASQUE_H2_CIDRS.includes(parts.slice(0, 3).join('.')) ? parts.slice(0, 3).join('.') : MASQUE_H2_CIDRS[randInt(0, MASQUE_H2_CIDRS.length - 1, rng)];
+          if (usedH2Hosts.size === 0) {
+            host = `${baseCidr}.2`;
+          } else {
+            let oct = randInt(2, 254, rng);
+            while (usedH2Hosts.has(`${baseCidr}.${oct}`) && usedH2Hosts.size < MASQUE_H2_CIDRS.length * 253) oct = oct >= 254 ? 2 : oct + 1;
+            host = `${baseCidr}.${oct}`;
+          }
+          usedH2Hosts.add(host);
         }
-        if (net === 'h2') usedH2Hosts.add(host);
         warpNodes.push({ proto: net, name: `WARP-${net === 'h2' ? 'H2' : 'QUIC'}-${host.split('.').slice(-2).join('.')}-${ep.port}`, server: host, port: ep.port, privateKey: mqPriv, peerPublicKey: mqPub, ipv4: masque.ipv4, ipv6: masque.ipv6, sni: MASQUE_SNIS[randInt(0, MASQUE_SNIS.length - 1, rng)], network: net });
       }
     }
@@ -1542,7 +1552,9 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
       proxyLines.push(`  - name: ${yq(n.name)}`, `    type: wireguard`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    ip: ${yq(n.ipv4)}`, `    ipv6: ${yq(n.ipv6)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    private-key: ${yq(n.privateKey)}`, `    reserved: [${n.reserved.join(', ')}]`, `    allowed-ips: ['0.0.0.0/0', '::/0']`, `    udp: true`, `    mtu: 1280`, `    persistent-keepalive: 25`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
       if (n.awgOpt) proxyLines.push(`    amnezia-wg-option:`, `      jc: ${n.awgOpt.jc}`, `      jmin: ${n.awgOpt.jmin}`, `      jmax: ${n.awgOpt.jmax}`, `      s1: 0`, `      s2: 0`, `      h1: 1`, `      h2: 2`, `      h3: 3`, `      h4: 4`);
     } else {
-      proxyLines.push(`  - name: ${yq(n.name)}`, `    type: masque`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    ip: ${yq(`${n.ipv4}/32`)}`, `    ipv6: ${yq(`${n.ipv6}/128`)}`, `    mtu: 1280`, `    udp: true`, `    sni: ${yq(n.sni)}`, `    network: ${n.network === 'h3' ? 'quic' : n.network}`, `    handshake-timeout: 10`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`, ...(n.network === 'h3' ? [`    bbr-profile: standard`] : [])] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
+      const bareV4 = String(n.ipv4 || '').split('/')[0].trim() || '172.16.0.2';
+      const bareV6 = String(n.ipv6 || '').split('/')[0].trim();
+      proxyLines.push(`  - name: ${yq(n.name)}`, `    type: masque`, `    server: ${yq(n.server)}`, `    port: ${n.port}`, ...(n.network === 'h2' ? [`    network: h2`] : []), `    uri: ${yq(MASQUE_URI)}`, `    sni: ${yq(n.sni)}`, `    private-key: ${yq(n.privateKey)}`, `    public-key: ${yq(n.peerPublicKey)}`, `    ip: ${yq(bareV4)}`, ...(bareV6 ? [`    ipv6: ${yq(bareV6)}`] : []), `    mtu: 1280`, `    udp: true`, `    handshake-timeout: 5`, ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
     }
   }
   const ccCounter = {}, byCc = {}, gateNames = [], pemCache = new Map();
