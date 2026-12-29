@@ -81,6 +81,7 @@ const CRON_ALERT_THROTTLE_MS = 86400 * 1000;
 const ROTATE_BUCKET_MS = 6 * 3600 * 1000;
 const FETCH_TIMEOUT_MS = 12000;
 const MAX_CSV_BYTES = 8 * 1024 * 1024;
+const MAX_CSV_LINE_CHARS = 65536;
 const MAX_JSON_BYTES = 65536;
 const MAX_STORED_CANDIDATES = 48;
 const TCP_PROBE_LIMIT = 28;
@@ -88,6 +89,7 @@ const TCP_PROBE_CONCURRENCY = 4;
 const TCP_PROBE_TIMEOUT_MS = 2500;
 const TCP_PROBE_EARLY_STOP = 16;
 const TCP_REUSE_MS = 6 * 3600 * 1000;
+const TCP_FAIL_COOLDOWN_MS = 2 * 3600 * 1000;
 const MAX_PRE_CANDIDATES = 64;
 const MAX_PRE_PER_CC = 10;
 const CFG_CACHE_TTL_MS = 60 * 1000;
@@ -841,7 +843,7 @@ async function loadSocketConnect() {
  */
 async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
   if (!connectFn || !host || port === 25 || port < 1 || port > 65535) return { tcpOk: null, tcpRttMs: null };
-  let socket = null, timer = null; const t0 = Date.now();
+  let socket = null, reader = null, writer = null, timer = null; const t0 = Date.now();
   try {
     socket = connectFn({ hostname: host, port });
     const timeoutP = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), TCP_PROBE_TIMEOUT_MS); });
@@ -850,10 +852,10 @@ async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
       const pkt = new Uint8Array(16);
       pkt[0] = 0x00; pkt[1] = 0x0e; pkt[2] = 0x38;
       crypto.getRandomValues(pkt.subarray(3, 11));
-      const writer = socket.writable.getWriter();
+      writer = socket.writable.getWriter();
       await Promise.race([writer.write(pkt), timeoutP]);
-      writer.releaseLock();
-      const reader = socket.readable.getReader();
+      try { writer.releaseLock(); } catch { } writer = null;
+      reader = socket.readable.getReader();
       let acc = new Uint8Array(0);
       for (let k = 0; k < 6 && acc.length < 3; k++) {
         const { value, done } = await Promise.race([reader.read(), timeoutP]);
@@ -861,25 +863,40 @@ async function probeTcpOne(connectFn, host, port, hasTlsWrap) {
         const merged = new Uint8Array(acc.length + value.length);
         merged.set(acc); merged.set(value, acc.length); acc = merged;
       }
-      reader.releaseLock();
+      try { await reader.cancel(); } catch { }
+      try { reader.releaseLock(); } catch { } reader = null;
       if (acc.length < 3 || (acc[2] & 0xf8) !== 0x40) return { tcpOk: false, tcpRttMs: null };
     }
     return { tcpOk: true, tcpRttMs: Math.max(1, Date.now() - t0) };
   } catch { return { tcpOk: false, tcpRttMs: null }; }
-  finally { if (timer) clearTimeout(timer); if (socket) { try { socket.close().catch(() => { }); } catch { } } }
+  finally {
+    if (timer) clearTimeout(timer);
+    if (reader) { try { reader.cancel().catch(() => { }); } catch { } try { reader.releaseLock(); } catch { } }
+    if (writer) { try { writer.abort().catch(() => { }); } catch { } try { writer.releaseLock(); } catch { } }
+    if (socket) { try { socket.close().catch(() => { }); } catch { } }
+  }
 }
 
 async function probePoolTcp(nodes, prevPool) {
   const connectFn = await loadSocketConnect();
-  if (!connectFn) return { nodes, probed: 0, alive: 0, skipped: true };
-  const prevFresh = Boolean(prevPool?.ts && (Date.now() - prevPool.ts < TCP_REUSE_MS));
+  if (!connectFn) return { nodes, probed: 0, alive: 0, skipped: true, badEps: {} };
+  const now = Date.now();
+  const prevFresh = Boolean(prevPool?.ts && (now - prevPool.ts < TCP_REUSE_MS));
   const prevAlive = new Map();
   if (prevFresh && Array.isArray(prevPool.nodes)) {
     for (const pn of prevPool.nodes) {
       if (pn.tcpOk === true && pn.proto === 'tcp') prevAlive.set(`${pn.server}:${pn.port}`, pn.tcpRttMs);
     }
   }
-  const tcpCandidates = selectBalancedNodes(nodes, DEFAULT_PREF_CCS, TCP_PROBE_LIMIT, 'tcp');
+  const badEps = {};
+  if (prevPool?.badEps && typeof prevPool.badEps === 'object') {
+    for (const [k, ts] of Object.entries(prevPool.badEps)) {
+      if (typeof ts === 'number' && now - ts < TCP_FAIL_COOLDOWN_MS) badEps[k] = ts;
+    }
+  }
+  const poolForPick = nodes.filter((n) => n.proto !== 'tcp' || !badEps[`${n.server}:${n.port}`]);
+  const pickSource = poolForPick.filter((n) => n.proto === 'tcp').length >= 8 ? poolForPick : nodes;
+  const tcpCandidates = selectBalancedNodes(pickSource, DEFAULT_PREF_CCS, TCP_PROBE_LIMIT, 'tcp');
   const toProbe = [], aliveCcs = new Set();
   let reused = 0, alive = 0;
   for (const n of tcpCandidates) {
@@ -900,12 +917,16 @@ async function probePoolTcp(nodes, prevPool) {
     for (let j = 0; j < batch.length; j++) {
       const r = results[j]; if (r.tcpOk === null) continue;
       probed++; batch[j].tcpOk = r.tcpOk; batch[j].tcpRttMs = r.tcpRttMs;
-      if (r.tcpOk) { alive++; aliveCcs.add(batch[j].cc); }
+      const k = `${batch[j].server}:${batch[j].port}`;
+      if (r.tcpOk) { alive++; aliveCcs.add(batch[j].cc); delete badEps[k]; }
+      else { badEps[k] = now; }
       batch[j].rank = scoreNode(batch[j]);
     }
   }
+  const badEntries = Object.entries(badEps).sort((a, b) => b[1] - a[1]).slice(0, 120);
+  const prunedBad = Object.fromEntries(badEntries);
   const filtered = nodes.filter((n) => n.tcpOk !== false);
-  return { nodes: filtered.length >= 8 ? filtered : nodes, probed: probed + reused, alive, skipped: false };
+  return { nodes: filtered.length >= 8 ? filtered : nodes, probed: probed + reused, alive, skipped: false, badEps: prunedBad };
 }
 
 function buildPublicStats(pool) {
@@ -1042,6 +1063,10 @@ async function fetchAndSelectCsvCandidates(sources, banSet, pinSet) {
               start = nl + 1;
             }
             remainder = chunk.slice(start);
+            if (remainder.length > MAX_CSV_LINE_CHARS) {
+              try { await reader.cancel(); } catch { }
+              throw new Error('非有效 CSV（单行超出 64KB 上限）');
+            }
           }
           remainder += decoder.decode();
           if (remainder) processLine(remainder);
@@ -1132,10 +1157,11 @@ async function refreshPool(env, opts = {}) {
       try {
         const pool = await fetchAndParseVpnGate(env, prevPool, banSet, pinSet);
         stage = 'probe';
-        const probed = skipProbe ? { nodes: pool.nodes, probed: 0, alive: 0, skipped: true } : await probePoolTcp(pool.nodes, prevPool);
+        const probed = skipProbe ? { nodes: pool.nodes, probed: 0, alive: 0, skipped: true, badEps: prevPool?.badEps || {} } : await probePoolTcp(pool.nodes, prevPool);
         pool.nodes = applyPinsFirst(probed.nodes, pinSet, MAX_STORED_CANDIDATES, DEFAULT_PREF_CCS, 'all');
         pool.countries = [...new Set(pool.nodes.map((n) => n.cc))].sort();
         pool.tcpProbed = probed.probed; pool.tcpAlive = probed.alive; pool.tcpSkipped = probed.skipped;
+        pool.badEps = probed.badEps || {};
         const usedBlobs = {};
         for (const n of pool.nodes) for (const rk of ['caRef', 'certRef', 'keyRef', 'taRef', 'tcRef', 'tcv2Ref']) if (n[rk] && pool.blobs[n[rk]]) usedBlobs[n[rk]] = pool.blobs[n[rk]];
         pool.blobs = usedBlobs;
