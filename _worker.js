@@ -2032,7 +2032,7 @@ var $ = function(id){ return document.getElementById(id); }, tt = null, BASE_SUB
 var PRESETS = [
   { name: '严格兼容版 (concord)', qs: '&compat=strict', desc: '去掉 ip-stack / BBR / arc 等扩展字段，防严格内核告警隔离。' },
   { name: '纯 OpenGate 直连版', qs: '&chain=0', desc: '不经 WARP 第 1 跳，适合海外或直连 OpenVPN 畅通网络。' },
-  { name: '纯 MASQUE 载体版', qs: '&wgc=0&mqc=4', desc: '彻底停用 WireGuard/AWG，仅用 MASQUE (QUIC + H2)。' },
+  { name: '纯 MASQUE 载体版', qs: '&wgc=0&mqc=4&mqh3=1&mqh2=0', desc: '彻底停用 WireGuard/AWG，仅用 MASQUE QUIC (HTTP/3)。' },
   { name: '纯 AWG 载体版', qs: '&mqc=0', desc: '停用 MASQUE，仅用 WireGuard / AmneziaWG 载体。' },
   { name: '双轨分流严选 TCP 版', qs: '&split=1&proto=tcp', desc: '大流量走 WARP 直出，两跳仅选 TCP 稳连落地。' },
   { name: '纯 TCP 稳连日韩 (8个)', qs: '&cc=JP,KR&proto=tcp&max=8', desc: '轻量低延迟，手机端或日韩出口首选。' },
