@@ -79,7 +79,7 @@ jobs:
             ['wg:warp:masque:v1', JSON.stringify({ deviceId: '87654321-test', privateKey: mqPriv, peerPublicKey: mqPeer, ipv4: '172.16.0.2', ipv6: '2606:4700:110::2', updatedAt: new Date().toISOString() })],
             ['wg:gate:pool:v1', JSON.stringify(pool)],
             ['wg:gate:publicStats:v1', JSON.stringify({ version: 1, updatedAt: pool.updatedAt, poolCount: 4, totalParsed: 4, tcpProbed: 4, tcpAlive: 4, blobDedupPct: 75, countries: { JP: { count: 1, avgMbps: 180, avgPing: 42, avgUptimeH: 48, tcpAliveRate: 1 } } })],
-            ['wg:cfg:settings:v1', JSON.stringify({ wgCount: 8, masqueCount: 4, gateCount: 16, awgMode: 'balanced', compatMode: 'standard', chainMode: true, preferredCcs: ['JP', 'US'], protoFilter: 'all', countryGroups: true, rulesMode: 'cn', adBlock: true, enableIpv6: true })],
+            ['wg:cfg:settings:v1', JSON.stringify({ wgCount: 8, masqueCount: 4, gateCount: 16, awgMode: 'balanced', compatMode: 'standard', chainMode: true, preferredCcs: ['JP', 'US'], protoFilter: 'all', autoGroup: false, rulesMode: 'cn', adBlock: true, enableIpv6: true })],
           ]);
           const env = {
             ADMIN: 'StrongPass_CI_123456',
@@ -136,6 +136,8 @@ jobs:
 
           const stdMinYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), env, ctx)).text();
           assert.ok(stdMinYaml.includes('name: "节点选择"') && stdMinYaml.includes('name: "WARP直连"') && stdMinYaml.includes('name: "落地选择"') && stdMinYaml.includes('dialer-proxy: "WARP直连"'));
+          const autoYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&auto=1&rules=cn`), env, ctx)).text();
+          assert.ok(autoYaml.includes('name: "WARP自动"') && autoYaml.includes('name: "落地自动"') && autoYaml.includes('+.msftconnecttest.com'));
           const strictYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&compat=strict&rules=minimal`), env, ctx)).text();
           assert.ok(!strictYaml.includes('ip-stack:') && !strictYaml.includes('skip-dst-address:') && !strictYaml.includes('cache-algorithm:'));
           writeFileSync('/tmp/warpgate-std.yaml', stdMinYaml);

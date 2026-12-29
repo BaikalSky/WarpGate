@@ -1362,7 +1362,7 @@ function sanitizeSettings(body, selfHost) {
     protoFilter: ['all', 'tcp', 'udp'].includes(pf) ? pf : 'all',
     chainMode: body?.chainMode !== false && body?.chainMode !== '0',
     compatMode: body?.compatMode === 'strict' ? 'strict' : 'standard',
-    countryGroups: body?.countryGroups !== false && body?.countryGroups !== '0',
+    autoGroup: body?.autoGroup === true || body?.autoGroup === '1',
     rulesMode: body?.rulesMode === 'minimal' ? 'minimal' : 'cn',
     adBlock: body?.adBlock !== false && body?.adBlock !== '0',
     splitMode: body?.splitMode !== false && body?.splitMode !== '0',
@@ -1432,7 +1432,7 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   const adsParam = url.searchParams.get('ads'), adBlock = adsParam !== null ? adsParam !== '0' : settings.adBlock;
   const splitParam = url.searchParams.get('split'), splitMode = splitParam !== null ? splitParam !== '0' : settings.splitMode;
   const ipv6Param = url.searchParams.get('ipv6'), enableIpv6 = ipv6Param !== null ? ipv6Param !== '0' : settings.enableIpv6;
-  const cgParam = url.searchParams.get('country'), countryGroups = cgParam !== null ? cgParam !== '0' : settings.countryGroups;
+  const autoParam = url.searchParams.get('auto'), autoGroup = autoParam !== null ? autoParam !== '0' : settings.autoGroup;
   const probeParam = url.searchParams.get('probe'), probeUrl = probeParam ? sanitizeProbeUrl(probeParam, url.hostname) : settings.probeUrl;
   const wgCount = url.searchParams.has('wgc') ? clampInt(url.searchParams.get('wgc'), 0, 24, settings.wgCount) : settings.wgCount;
   const masqueCount = url.searchParams.has('mqc') ? clampInt(url.searchParams.get('mqc'), 0, 16, settings.masqueCount) : settings.masqueCount;
@@ -1512,12 +1512,12 @@ async function buildSubscriptionPlan(env, url, opts = {}) {
   if (strictCc) { const ccSet = new Set(preferredCcs), narrowed = sourceNodes.filter((n) => ccSet.has(n.cc)); if (narrowed.length) sourceNodes = narrowed; }
   const gateNodes = applyPinsFirst(sourceNodes, pinSet, gateCount, preferredCcs, protoFilter);
 
-  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, splitMode, enableIpv6, countryGroups, probeUrl, wgCount, masqueCount, masqueQuic, masqueH2, activeSnis, bans, pins, pinSet, warpNodes, gateNodes, banFallback, stalePool };
+  return { pool, wgReady, mqReady, wgVer, mqVer, forceRefresh, effectiveSeed, chainMode, preferredCcs, strictCc, gateCount, protoFilter, awgMode, rulesMode, compatMode, adBlock, splitMode, enableIpv6, autoGroup, probeUrl, wgCount, masqueCount, masqueQuic, masqueH2, activeSnis, bans, pins, pinSet, warpNodes, gateNodes, banFallback, stalePool };
 }
 
 async function handleSubPreview(env, url) {
   const plan = await buildSubscriptionPlan(env, url, { allowFetch: false });
-  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode, plan.splitMode);
+  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.autoGroup, plan.chainMode, plan.compatMode, plan.splitMode);
   return jsonResp({
     ok: true,
     summary: { degraded: plan.gateNodes.length === 0, banFallback: plan.banFallback, stalePool: plan.stalePool, chainMode: plan.chainMode, splitMode: plan.splitMode, compatMode: plan.compatMode, rulesMode: plan.rulesMode, adBlock: plan.adBlock, enableIpv6: plan.enableIpv6, awgMode: plan.awgMode, yamlBytes: new TextEncoder().encode(built.yaml).byteLength, ruleCount: built.ruleCount, groups: built.groupNames },
@@ -1545,7 +1545,7 @@ async function handleSub(request, env, url, ctx) {
 
   let etag = null;
   if (!plan.forceRefresh) {
-    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgVer, plan.mqVer, plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.splitMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.countryGroups ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.masqueQuic ? '1' : '0', plan.masqueH2 ? '1' : '0', plan.activeSnis.join(','), plan.bans.join(','), plan.pins.join(',')].join('|');
+    const etagInput = [APP_VERSION, plan.effectiveSeed, plan.wgVer, plan.mqVer, plan.pool?.updatedAt || plan.pool?.ts || '', plan.chainMode ? '1' : '0', plan.splitMode ? '1' : '0', plan.preferredCcs.join(','), plan.strictCc ? '1' : '0', plan.gateCount, plan.protoFilter, plan.awgMode, plan.rulesMode, plan.compatMode, plan.adBlock ? '1' : '0', plan.enableIpv6 ? '1' : '0', plan.autoGroup ? '1' : '0', plan.probeUrl, plan.wgCount, plan.masqueCount, plan.masqueQuic ? '1' : '0', plan.masqueH2 ? '1' : '0', plan.activeSnis.join(','), plan.bans.join(','), plan.pins.join(',')].join('|');
     const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(etagInput));
     etag = `"wgate-${bytesToHex(new Uint8Array(hashBuf).slice(0, 12))}"`;
   }
@@ -1566,7 +1566,7 @@ async function handleSub(request, env, url, ctx) {
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers: subHeaders });
 
   ctx.waitUntil(recordAuditThrottled(env, request, url));
-  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.countryGroups, plan.chainMode, plan.compatMode, plan.splitMode);
+  const built = renderMihomoYaml(plan.warpNodes, plan.gateNodes, plan.pool?.blobs || {}, plan.probeUrl, plan.rulesMode, plan.enableIpv6, plan.adBlock, plan.autoGroup, plan.chainMode, plan.compatMode, plan.splitMode);
   return new Response(built.yaml, { headers: subHeaders });
 }
 
@@ -1583,7 +1583,7 @@ async function recordAuditThrottled(env, request, url) {
   } catch (e) { console.error('[WarpGate audit]', e?.message || e); }
 }
 
-function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, countryGroups, chainMode, compatMode, splitMode) {
+function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enableIpv6, adBlock, autoGroup, chainMode, compatMode, splitMode) {
   const strictCompat = compatMode === 'strict';
   const nameCounts = new Map(), usedNames = new Set();
   const uniq = (raw) => {
@@ -1632,18 +1632,21 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
     proxyLines.push(`    handshake-timeout: 12`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`, ...(chainMode && hasWarp ? [`    dialer-proxy: "WARP直连"`] : []), ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
   }
   const useCnRules = rulesMode !== 'minimal', useAdBlock = useCnRules && adBlock, useSplit = useCnRules && Boolean(splitMode) && hasWarp && hasGate;
+  const useAuto = Boolean(autoGroup);
   const mainGroupItems = [...(hasGate ? ['落地选择'] : []), ...(hasWarp ? ['WARP直连'] : []), 'DIRECT'];
-  const groupNames = ['节点选择', ...(hasWarp ? ['WARP直连'] : []), ...(hasGate ? ['落地选择'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
+  const groupNames = ['节点选择', ...(hasWarp ? ['WARP直连', ...(useAuto ? ['WARP自动'] : [])] : []), ...(hasGate ? ['落地选择', ...(useAuto ? ['落地自动'] : [])] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
   const groups = [`  - name: "节点选择"`, `    type: select`, `    proxies:`, ...mainGroupItems.map((x) => `      - ${yq(x)}`)];
   if (hasWarp) {
-    groups.push(`  - name: "WARP直连"`, `    type: select`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`));
+    groups.push(`  - name: "WARP直连"`, `    type: select`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`), ...(useAuto ? [`      - "WARP自动"`] : []));
+    if (useAuto) groups.push(`  - name: "WARP自动"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 4500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`));
   }
   if (hasGate) {
-    groups.push(`  - name: "落地选择"`, `    type: select`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`));
+    groups.push(`  - name: "落地选择"`, `    type: select`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`), ...(useAuto ? [`      - "落地自动"`] : []));
+    if (useAuto) groups.push(`  - name: "落地自动"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`));
   }
   if (useAdBlock) groups.push(`  - name: "🛡️ 广告拦截"`, `    type: select`, `    proxies:`, `      - REJECT`, `      - DIRECT`);
   const rawRules = buildRuleSet(rulesMode, useAdBlock, useSplit), rules = rawRules.map((line) => `  - ${line}`);
-  const dnsPolicy = useCnRules ? [`  nameserver-policy:`, `    "geosite:private,cn":`, `      - https://223.5.5.5/dns-query`, `      - https://doh.pub/dns-query`] : [];
+  const dnsPolicy = useCnRules ? [`  nameserver-policy:`, `    "geosite:private,cn":`, `      - https://223.5.5.5/dns-query`, `      - https://doh.pub/dns-query`, `    "+.msftconnecttest.com,+.msftncsi.com,+.ntp.org,+.pool.ntp.org":`, `      - https://223.5.5.5/dns-query`, `      - https://doh.pub/dns-query`] : [];
   const yaml = [
     `mixed-port: 7890`, `allow-lan: false`, `mode: rule`, `log-level: warning`, `ipv6: ${enableIpv6}`,
     `unified-delay: true`, `tcp-concurrent: true`, `keep-alive-idle: 600`, `keep-alive-interval: 30`, `find-process-mode: strict`,
@@ -2048,7 +2051,7 @@ function buildAdminHtml(adminPath) {
           <label class="check-row-item"><input id="masqueQuic" type="checkbox" onchange="onParamChange()"><span><b>启用 MASQUE QUIC (HTTP/3)</b> <span class="param-tag">&amp;mqh3=1|0</span><span class="check-desc">Cloudflare 主力 MASQUE 传输，兼容 mihomo（推荐开启）。</span></span></label>
           <label class="check-row-item"><input id="masqueH2" type="checkbox" onchange="onParamChange()"><span><b>启用 MASQUE H2 (TCP/HTTP/2)</b> <span class="param-tag">&amp;mqh2=1|0</span><span class="check-desc">部分内核/网络下易断开或不支持，默认关闭，按需开启。</span></span></label>
           <label class="check-row-item"><input id="splitMode" type="checkbox" onchange="onParamChange()"><span><b>双轨智能分流（YouTube / GitHub 等走 WARP 满速）</b> <span class="param-tag">&amp;split=1|0</span><span class="check-desc">仅 <code>cn</code> 规则生效：大流量开发/视频走「WARP直连」，AI 与其余外网走「节点选择」，零手动维护规则。</span></span></label>
-          <label class="check-row-item"><input id="countryGroups" type="checkbox" onchange="onParamChange()"><span><b>按国家自动建测速分组</b> <span class="param-tag">&amp;country=1|0</span><span class="check-desc">同国家 ≥ 2 个节点时自动生成独立国家组。</span></span></label>
+          <label class="check-row-item"><input id="autoGroup" type="checkbox" onchange="onParamChange()"><span><b>附带自动测速选项（WARP自动 / 落地自动）</b> <span class="param-tag">&amp;auto=1|0</span><span class="check-desc">默认关闭以保持 3 个纯手动分组；开启后在末尾追加 <code>url-test</code> 自动优选子项，手动仍为默认。</span></span></label>
           <label class="check-row-item"><input id="adBlock" type="checkbox" onchange="onParamChange()"><span><b>默认开启去广告</b> <span class="param-tag">&amp;ads=1|0</span><span class="check-desc">生成「🛡️ 广告拦截」策略组（默认 REJECT，误杀一键切 DIRECT）。</span></span></label>
           <label class="check-row-item"><input id="enableIpv6" type="checkbox" onchange="onParamChange()"><span><b>启用 IPv6 双栈</b> <span class="param-tag">&amp;ipv6=1|0</span><span class="check-desc">宽带 IPv6 不稳时可取消勾选。</span></span></label>
           <label class="check-row-item"><input id="autoRotate" type="checkbox" onchange="onParamChange()"><span><b>每 6 小时自动轮换 WARP IP</b><span class="check-desc">取消则锁定当前批次，直到手动点击「换一批 WARP IP」。</span></span></label>
@@ -2097,7 +2100,7 @@ async function api(p, o){ var opts=o||{}; opts.headers=Object.assign({'content-t
 function setDirty(dirty){ setBadge($('dirtyBadge'), dirty ? 'warn' : 'ok', dirty ? '有未保存修改' : '已保存'); }
 function currentQueryParams(){
   var wgc = Math.max(0, Math.min(24, parseInt($('wgCount').value, 10) || 0)), mqc = Math.max(0, Math.min(16, parseInt($('masqueCount').value, 10) || 0));
-  var parts = ['chain='+($('chainMode').checked?'1':'0'), 'compat='+encodeURIComponent($('compatMode').value), 'awg='+encodeURIComponent($('awgMode').value), 'proto='+encodeURIComponent($('protoFilter').value), 'rules='+encodeURIComponent($('rulesMode').value), 'max='+encodeURIComponent(String(Math.max(2,Math.min(32,parseInt($('gateCount').value,10)||16)))), 'wgc='+wgc, 'mqc='+mqc, 'mqh3='+($('masqueQuic').checked?'1':'0'), 'mqh2='+($('masqueH2').checked?'1':'0'), 'country='+($('countryGroups').checked?'1':'0'), 'split='+($('splitMode').checked?'1':'0'), 'ads='+($('adBlock').checked?'1':'0'), 'ipv6='+($('enableIpv6').checked?'1':'0')];
+  var parts = ['chain='+($('chainMode').checked?'1':'0'), 'compat='+encodeURIComponent($('compatMode').value), 'awg='+encodeURIComponent($('awgMode').value), 'proto='+encodeURIComponent($('protoFilter').value), 'rules='+encodeURIComponent($('rulesMode').value), 'max='+encodeURIComponent(String(Math.max(2,Math.min(32,parseInt($('gateCount').value,10)||16)))), 'wgc='+wgc, 'mqc='+mqc, 'mqh3='+($('masqueQuic').checked?'1':'0'), 'mqh2='+($('masqueH2').checked?'1':'0'), 'auto='+($('autoGroup').checked?'1':'0'), 'split='+($('splitMode').checked?'1':'0'), 'ads='+($('adBlock').checked?'1':'0'), 'ipv6='+($('enableIpv6').checked?'1':'0')];
   var cc = $('preferredCcs').value.trim().toUpperCase().replace(/\s+/g, ''); if (cc) parts.push('cc=' + encodeURIComponent(cc));
   var pr = $('probeUrl').value.trim(); if (pr) parts.push('probe=' + encodeURIComponent(pr));
   var sn = $('masqueSnis').value.trim().replace(/\s+/g, ''); if (sn) parts.push('sni=' + encodeURIComponent(sn));
@@ -2164,7 +2167,7 @@ function resetDefaultSettings(){
   $('probeUrl').value = 'http://www.gstatic.com/generate_204';
   $('chainMode').checked = true;
   $('splitMode').checked = true;
-  $('countryGroups').checked = true;
+  $('autoGroup').checked = false;
   $('adBlock').checked = true;
   $('enableIpv6').checked = true;
   $('autoRotate').checked = true;
@@ -2258,7 +2261,7 @@ async function loadStatus(){
     $('masqueSnis').value = (s.masqueSnis || []).join(',');
     $('probeUrl').value = s.probeUrl || '';
     $('chainMode').checked = s.chainMode !== false;
-    $('countryGroups').checked = s.countryGroups !== false;
+    $('autoGroup').checked = s.autoGroup === true;
     $('adBlock').checked = s.adBlock !== false;
     $('splitMode').checked = s.splitMode !== false;
     $('enableIpv6').checked = s.enableIpv6 !== false;
@@ -2312,7 +2315,7 @@ async function saveSettings(){
     var d=await api('/api/settings',{method:'POST',body:JSON.stringify({
       preferredCcs:$('preferredCcs').value, compatMode:$('compatMode').value, awgMode:$('awgMode').value, protoFilter:$('protoFilter').value, rulesMode:$('rulesMode').value,
       wgCount:$('wgCount').value, masqueCount:$('masqueCount').value, masqueQuic:$('masqueQuic').checked, masqueH2:$('masqueH2').checked, masqueSnis:$('masqueSnis').value, gateCount:$('gateCount').value, probeUrl:$('probeUrl').value.trim(),
-      chainMode:$('chainMode').checked, splitMode:$('splitMode').checked, countryGroups:$('countryGroups').checked, adBlock:$('adBlock').checked, enableIpv6:$('enableIpv6').checked, autoRotate:$('autoRotate').checked
+      chainMode:$('chainMode').checked, splitMode:$('splitMode').checked, autoGroup:$('autoGroup').checked, adBlock:$('adBlock').checked, enableIpv6:$('enableIpv6').checked, autoRotate:$('autoRotate').checked
     })});
     $('preferredCcs').value=(d.settings.preferredCcs||[]).join(','); $('wgCount').value=d.settings.wgCount; $('masqueCount').value=d.settings.masqueCount; $('masqueSnis').value=(d.settings.masqueSnis||[]).join(','); $('probeUrl').value=d.settings.probeUrl||'';
     setDirty(false); rebuildLinks(); toast('已保存为默认主链接配置','ok');
