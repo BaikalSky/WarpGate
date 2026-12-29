@@ -4,8 +4,8 @@
 
 单文件、零外部依赖、工业生产级 **Cloudflare WARP + VPN Gate 一体化两跳订阅引擎**（兼容 Go `mihomo` 与 Rust `concord` / FlClash），融合前台 **WarpGate · 光纤跃迁** 单模式街机小游戏与隐藏后台控制中心。
 
-> **主链路**：`client ──► 🛟 WARP载体 (AWG/MASQUE) ──► ⚡ OpenGate (OpenVPN) ──► target`  
-> 同时在 `🚀 节点选择` 内置 **`🛟 仅用WARP高速直出`**，并在 OpenGate 临时空池时**自动优雅降级为 `WARP-only`**，一条订阅永不断网。
+> **主链路**：`client ──► WARP直连 (AWG/MASQUE) ──► 落地选择 (OpenVPN) ──► target`  
+> 同时在 `节点选择` 内手动切换 **`落地选择`** / **`WARP直连`**，并在 OpenGate 临时空池时**自动优雅降级为 `WARP-only`**，一条订阅永不断网。
 
 ## 架构与路由
 
@@ -18,7 +18,7 @@
 
 ## 核心特性
 
-- **一体化两跳直连**：同一份 YAML 内直接输出 WARP 载体与挂载 `dialer-proxy: "🛟 WARP载体"` 的 OpenVPN 节点，彻底告别跨订阅 `proxy-providers` 兼容问题；支持无缝导入 `ZeroWARP` / `ZeroGate` 备份 JSON。
+- **一体化两跳直连**：同一份 YAML 内直接输出 `WARP直连` 与挂载 `dialer-proxy: "WARP直连"` 的 OpenVPN 节点（汇总在 `落地选择`），彻底告别跨订阅 `proxy-providers` 兼容问题；支持无缝导入 `ZeroWARP` / `ZeroGate` 备份 JSON。
 - **WARP 载体引擎**：
   - 2026 验证的 5 条黄金注册端点（`api.cloudflareclient.com/v0a5641` → `api.devices.cloudflare.com/v0a5641` → `v0a4471` → `v0a4005` → `v0a2158`），尊重 `Retry-After`、同源 `429` 熔断、`PATCH` 自动重试、拦截误返回的 WG 公钥，支持 `WARP_REG_EXTRA` 扩展
   - `MASQUE H2` 前 2 槽保底官方基准入口（`162.159.198/199/197/192.1–2`），其余放开 `162.159.198/199/197/192.1–254` 随机去重；开启 IPv6 双栈时自动附带 1 个 AWG 与 1 个 MASQUE QUIC 官方 IPv6 入口（`2606:4700:100::` / `102::`）；`wgCount` / `masqueCount` 均支持设为 `0`（可切纯 MASQUE 或纯 AWG）

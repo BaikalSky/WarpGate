@@ -135,6 +135,7 @@ jobs:
           assert.equal((await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}`, { headers: { 'If-None-Match': etag } }), env, ctx)).status, 304);
 
           const stdMinYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&rules=minimal`), env, ctx)).text();
+          assert.ok(stdMinYaml.includes('name: "节点选择"') && stdMinYaml.includes('name: "WARP直连"') && stdMinYaml.includes('name: "落地选择"') && stdMinYaml.includes('dialer-proxy: "WARP直连"'));
           const strictYaml = await (await worker.fetch(new Request(`https://ci.example.com/sub?token=${token}&compat=strict&rules=minimal`), env, ctx)).text();
           assert.ok(!strictYaml.includes('ip-stack:') && !strictYaml.includes('skip-dst-address:') && !strictYaml.includes('cache-algorithm:'));
           writeFileSync('/tmp/warpgate-std.yaml', stdMinYaml);

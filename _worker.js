@@ -338,21 +338,21 @@ function matchIpv4Cidr(host, cidr) {
 }
 function buildRuleSet(rulesMode, adBlock, splitMode) {
   const lan = ['IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve', 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve', 'IP-CIDR,169.254.0.0/16,DIRECT,no-resolve', 'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve', 'IP-CIDR6,::1/128,DIRECT,no-resolve', 'IP-CIDR6,fc00::/7,DIRECT,no-resolve', 'IP-CIDR6,fe80::/10,DIRECT,no-resolve'];
-  if (rulesMode === 'minimal') return lan.concat(['MATCH,🚀 节点选择']);
+  if (rulesMode === 'minimal') return lan.concat(['MATCH,节点选择']);
   const out = ['GEOSITE,private,DIRECT'].concat(lan);
   if (adBlock) out.push('GEOSITE,category-ads-all,🛡️ 广告拦截');
   if (splitMode) {
     out.push(
-      'GEOSITE,openai,🚀 节点选择',
-      'GEOSITE,category-ai-!cn,🚀 节点选择',
-      'GEOSITE,youtube,⚡ 高速直出',
-      'GEOSITE,github,⚡ 高速直出',
-      'GEOSITE,onedrive,⚡ 高速直出',
-      'GEOSITE,steam,⚡ 高速直出',
-      'GEOSITE,spotify,⚡ 高速直出'
+      'GEOSITE,openai,节点选择',
+      'GEOSITE,category-ai-!cn,节点选择',
+      'GEOSITE,youtube,WARP直连',
+      'GEOSITE,github,WARP直连',
+      'GEOSITE,onedrive,WARP直连',
+      'GEOSITE,steam,WARP直连',
+      'GEOSITE,spotify,WARP直连'
     );
   }
-  out.push('GEOSITE,geolocation-!cn,🚀 节点选择', 'GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,🚀 节点选择');
+  out.push('GEOSITE,geolocation-!cn,节点选择', 'GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,节点选择');
   return out;
 }
 
@@ -1629,31 +1629,18 @@ function renderMihomoYaml(warpNodes, gateNodes, blobs, probeUrl, rulesMode, enab
     if (n.dataCiphersFallback) proxyLines.push(`    data-ciphers-fallback: ${yq(n.dataCiphersFallback)}`);
     if (n.auth) proxyLines.push(`    auth: ${yq(n.auth)}`);
     if (n.compLzo) proxyLines.push(`    comp-lzo: ${yq(n.compLzo)}`);
-    proxyLines.push(`    handshake-timeout: 12`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`, ...(chainMode && hasWarp ? [`    dialer-proxy: "🛟 WARP载体"`] : []), ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
+    proxyLines.push(`    handshake-timeout: 12`, `    ping: 15`, `    ping-restart: 60`, `    udp: true`, ...(chainMode && hasWarp ? [`    dialer-proxy: "WARP直连"`] : []), ...(!strictCompat ? [`    ip-stack:`, `      mode: auto`, `      congestion-controller: bbr`] : []), `    remote-dns-resolve: true`, `    dns: [1.1.1.1, 8.8.8.8]`);
   }
   const useCnRules = rulesMode !== 'minimal', useAdBlock = useCnRules && adBlock, useSplit = useCnRules && Boolean(splitMode) && hasWarp && hasGate;
-  const ccGroupNames = [], ccGroupYaml = [];
-  if (countryGroups && hasGate) {
-    for (const cc of Object.keys(byCc)) {
-      if (byCc[cc].length < 2) continue;
-      const gName = `${ccFlag(cc)} ${cc} 自动`; ccGroupNames.push(gName);
-      ccGroupYaml.push(`  - name: ${yq(gName)}`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...byCc[cc].map((x) => `      - ${yq(x)}`));
-    }
+  const mainGroupItems = [...(hasGate ? ['落地选择'] : []), ...(hasWarp ? ['WARP直连'] : []), 'DIRECT'];
+  const groupNames = ['节点选择', ...(hasWarp ? ['WARP直连'] : []), ...(hasGate ? ['落地选择'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
+  const groups = [`  - name: "节点选择"`, `    type: select`, `    proxies:`, ...mainGroupItems.map((x) => `      - ${yq(x)}`)];
+  if (hasWarp) {
+    groups.push(`  - name: "WARP直连"`, `    type: select`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`));
   }
-  const mainGroupItems = hasGate
-    ? ['⚡ 全部落地自动', ...ccGroupNames, ...(hasWarp ? ['🛟 仅用WARP高速直出'] : []), '🛟 落地故障转移', ...gateNames]
-    : ['🛟 仅用WARP高速直出', '🛟 WARP载体', ...warpNames];
-  const groupNames = ['🚀 节点选择', ...(hasGate ? ['⚡ 全部落地自动', ...ccGroupNames, '🛟 落地故障转移'] : []), ...(hasWarp ? ['🛟 WARP载体', '🛟 仅用WARP高速直出'] : []), ...(useSplit ? ['⚡ 高速直出'] : []), ...(useAdBlock ? ['🛡️ 广告拦截'] : [])];
-  const groups = [`  - name: "🚀 节点选择"`, `    type: select`, `    proxies:`, ...mainGroupItems.map((x) => `      - ${yq(x)}`)];
   if (hasGate) {
-    groups.push(
-      `  - name: "⚡ 全部落地自动"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 10000`, `    max-failed-times: 2`, `    tolerance: 100`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
-      ...ccGroupYaml,
-      `  - name: "🛟 落地故障转移"`, `    type: fallback`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 120`, `    timeout: 10000`, `    max-failed-times: 2`, `    lazy: true`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`),
-    );
+    groups.push(`  - name: "落地选择"`, `    type: select`, `    proxies:`, ...gateNames.map((x) => `      - ${yq(x)}`));
   }
-  if (hasWarp) groups.push(`  - name: "🛟 WARP载体"`, `    type: url-test`, `    url: ${yq(probeUrl)}`, `    expected-status: 204`, `    interval: 240`, `    timeout: 4500`, `    max-failed-times: 3`, `    tolerance: 80`, `    lazy: false`, `    proxies:`, ...warpNames.map((x) => `      - ${yq(x)}`), `  - name: "🛟 仅用WARP高速直出"`, `    type: select`, `    proxies:`, `      - "🛟 WARP载体"`, ...warpNames.map((x) => `      - ${yq(x)}`));
-  if (useSplit) groups.push(`  - name: "⚡ 高速直出"`, `    type: select`, `    proxies:`, `      - "🛟 仅用WARP高速直出"`, `      - "🚀 节点选择"`);
   if (useAdBlock) groups.push(`  - name: "🛡️ 广告拦截"`, `    type: select`, `    proxies:`, `      - REJECT`, `      - DIRECT`);
   const rawRules = buildRuleSet(rulesMode, useAdBlock, useSplit), rules = rawRules.map((line) => `  - ${line}`);
   const dnsPolicy = useCnRules ? [`  nameserver-policy:`, `    "geosite:private,cn":`, `      - https://223.5.5.5/dns-query`, `      - https://doh.pub/dns-query`] : [];
@@ -2060,7 +2047,7 @@ function buildAdminHtml(adminPath) {
           <label class="check-row-item"><input id="chainMode" type="checkbox" onchange="onParamChange()"><span><b>启用两跳（WARP → OpenGate）</b> <span class="param-tag">&amp;chain=1|0</span><span class="check-desc">国内宽带强烈推荐勾选；取消则直连 OpenVPN。</span></span></label>
           <label class="check-row-item"><input id="masqueQuic" type="checkbox" onchange="onParamChange()"><span><b>启用 MASQUE QUIC (HTTP/3)</b> <span class="param-tag">&amp;mqh3=1|0</span><span class="check-desc">Cloudflare 主力 MASQUE 传输，兼容 mihomo（推荐开启）。</span></span></label>
           <label class="check-row-item"><input id="masqueH2" type="checkbox" onchange="onParamChange()"><span><b>启用 MASQUE H2 (TCP/HTTP/2)</b> <span class="param-tag">&amp;mqh2=1|0</span><span class="check-desc">部分内核/网络下易断开或不支持，默认关闭，按需开启。</span></span></label>
-          <label class="check-row-item"><input id="splitMode" type="checkbox" onchange="onParamChange()"><span><b>双轨智能分流（YouTube / GitHub 等走 WARP 满速）</b> <span class="param-tag">&amp;split=1|0</span><span class="check-desc">仅 <code>cn</code> 规则生效：大流量开发/视频走「⚡ 高速直出」(WARP)，AI 与其余外网走两跳 OpenGate，零手动维护规则。</span></span></label>
+          <label class="check-row-item"><input id="splitMode" type="checkbox" onchange="onParamChange()"><span><b>双轨智能分流（YouTube / GitHub 等走 WARP 满速）</b> <span class="param-tag">&amp;split=1|0</span><span class="check-desc">仅 <code>cn</code> 规则生效：大流量开发/视频走「WARP直连」，AI 与其余外网走「节点选择」，零手动维护规则。</span></span></label>
           <label class="check-row-item"><input id="countryGroups" type="checkbox" onchange="onParamChange()"><span><b>按国家自动建测速分组</b> <span class="param-tag">&amp;country=1|0</span><span class="check-desc">同国家 ≥ 2 个节点时自动生成独立国家组。</span></span></label>
           <label class="check-row-item"><input id="adBlock" type="checkbox" onchange="onParamChange()"><span><b>默认开启去广告</b> <span class="param-tag">&amp;ads=1|0</span><span class="check-desc">生成「🛡️ 广告拦截」策略组（默认 REJECT，误杀一键切 DIRECT）。</span></span></label>
           <label class="check-row-item"><input id="enableIpv6" type="checkbox" onchange="onParamChange()"><span><b>启用 IPv6 双栈</b> <span class="param-tag">&amp;ipv6=1|0</span><span class="check-desc">宽带 IPv6 不稳时可取消勾选。</span></span></label>
