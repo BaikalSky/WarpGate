@@ -46,7 +46,8 @@
 | `&max=16` | 输出 OpenGate 落地节点数量上限（1–32） |
 | `&proto=all\|tcp\|udp` | OpenVPN 协议筛选 |
 | `&awg=balanced\|strong\|off` | 切换 WARP 混淆档位 |
-| `&wgc=8` / `&mqc=4` | 分别覆盖 WARP AWG 数量（0–24）与 MASQUE H2/QUIC 数量（0–16） |
+| `&wgc=8` / `&mqc=4` | 分别覆盖 WARP AWG 数量（0–24）与 MASQUE 每协议数量（0–16） |
+| `&mqh3=1\|0` / `&mqh2=1\|0` | 独立开关 MASQUE QUIC (HTTP/3) 与 H2 (TCP/HTTP/2) |
 | `&rules=cn\|minimal` | 切换完整分流 / 极简离线规则 |
 | `&split=1\|0` | 开关双轨智能分流（仅 `cn` 规则生效：大流量走 WARP 直出，AI/其余走两跳） |
 | `&country=1\|0` | 开关按国家自动建测速分组 |
