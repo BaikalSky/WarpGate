@@ -48,6 +48,7 @@
 | `&awg=balanced\|strong\|off` | 切换 WARP 混淆档位 |
 | `&wgc=8` / `&mqc=4` | 分别覆盖 WARP AWG 数量（0–24）与 MASQUE 每协议数量（0–16） |
 | `&mqh3=1\|0` / `&mqh2=1\|0` | 独立开关 MASQUE QUIC (HTTP/3) 与 H2 (TCP/HTTP/2) |
+| `&sni=a.com,b.com` | 覆盖 MASQUE SNI 列表（优先于后台设置与 `MASQUE_SNI_LIST`） |
 | `&rules=cn\|minimal` | 切换完整分流 / 极简离线规则 |
 | `&split=1\|0` | 开关双轨智能分流（仅 `cn` 规则生效：大流量走 WARP 直出，AI/其余走两跳） |
 | `&country=1\|0` | 开关按国家自动建测速分组 |
@@ -64,6 +65,7 @@
 | Secret / Env | `ADMIN` | 是 | 后台强密码（至少 8 位且非常见弱口令） |
 | Env | `ADMIN_PATH` | 否 | 自定义后台路径（如 `/my-ops-9f2a`），默认 `/admin` |
 | Env | `WARP_REG_EXTRA` | 否 | 自定义 WARP 注册端点或反代（逗号分隔） |
+| Env | `MASQUE_SNI_LIST` | 否 | 自定义 MASQUE SNI 域名列表（逗号分隔，覆盖内置多元预设） |
 | Env | `VPNGATE_MIRROR_URL` | 否 | 备用 VPN Gate CSV 镜像地址（逗号分隔） |
 | Send Email | `EMAIL` | 否 | 绑定后配合 `ALERT_FROM` / `ALERT_TO` 启用告警与周报备份 |
 | Env | `ALERT_FROM` / `ALERT_TO` | 否 | 发件地址与已验证的个人收件邮箱 |
