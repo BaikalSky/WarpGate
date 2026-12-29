@@ -207,12 +207,19 @@ jobs:
           assert.equal(stRes.status, 200);
           assert.ok((stRes.headers.get('x-warpgate-degraded') || '').includes('stale-pool'));
 
-          // 12. handleImport 非法凭证拒绝
+          // 12. handleImport 非法凭证及误填 121B MASQUE 私钥拒绝
           const badImp = await worker.fetch(new Request('https://ci.example.com/api/keys/import', {
             method: 'POST', headers: authHdr,
             body: JSON.stringify({ wg: { privateKey: 'bad', peerPublicKey: 'bad', ipv4: 'not-ip' } }),
           }), env, ctx);
           assert.equal(badImp.status, 400);
+          const wrongKeyImp = await worker.fetch(new Request('https://ci.example.com/api/keys/import', {
+            method: 'POST', headers: authHdr,
+            body: JSON.stringify({ wg: { privateKey: Buffer.alloc(121, 7).toString('base64'), peerPublicKey: wgPeer, ipv4: '172.16.0.2' } }),
+          }), env, ctx);
+          assert.equal(wrongKeyImp.status, 400);
+          const wrongKeyJson = await wrongKeyImp.json();
+          assert.ok(String(wrongKeyJson.error || '').includes('121'));
 
           // 13. /health 返回 lastRefresh 字段
           const healthJson = await (await worker.fetch(new Request('https://ci.example.com/health'), env, ctx)).json();

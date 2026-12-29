@@ -96,6 +96,7 @@ const MAX_BANS = 200;
 const MAX_PINS = 24;
 const MIN_ADMIN_LEN = 8;
 const DEFAULT_WG_PEER_PUB = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
+const DEFAULT_MASQUE_PEER_PUB = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==';
 const DEFAULT_PROBE_URL = 'http://www.gstatic.com/generate_204';
 const DEFAULT_PREF_CCS = ['JP', 'KR', 'US', 'SG', 'TW', 'DE', 'GB', 'CA'];
 const VALID_AWG_MODES = ['balanced', 'strong', 'off'];
@@ -144,15 +145,37 @@ const CFG_CACHE = new WeakMap();
 const WEEKLY_COOLDOWN = { alerts: 0, subTicks: 0 };
 function getKvCache(env) {
   let c = CFG_CACHE.get(env.KV);
-  if (!c) { c = { settings: new Map(), lists: new Map() }; CFG_CACHE.set(env.KV, c); }
+  if (!c) { c = { settings: new Map(), lists: new Map(), creds: new Map(), subToken: { ts: 0, value: null } }; CFG_CACHE.set(env.KV, c); }
   return c;
 }
 function invalidateCfgCache(env, key) {
   const c = env?.KV ? CFG_CACHE.get(env.KV) : null;
   if (!c) return;
   if (!key || key === 'settings') c.settings.clear();
-  if (!key) c.lists.clear();
-  else if (key !== 'settings') c.lists.delete(key);
+  if (!key) { c.lists.clear(); c.creds.clear(); c.subToken = { ts: 0, value: null }; }
+  else if (key !== 'settings') { c.lists.delete(key); c.creds.delete(key); if (key === KV_KEYS.SUB_TOKEN) c.subToken = { ts: 0, value: null }; }
+}
+async function getKvCredCached(env, key) {
+  const c = getKvCache(env), now = Date.now(), cached = c.creds.get(key);
+  if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data;
+  const data = await env.KV.get(key, 'json');
+  c.creds.set(key, { ts: now, data });
+  return data;
+}
+async function putKvCredCached(env, key, data) {
+  await env.KV.put(key, JSON.stringify(data));
+  getKvCache(env).creds.set(key, { ts: Date.now(), data });
+}
+async function getSubTokenCached(env) {
+  const c = getKvCache(env), now = Date.now();
+  if (c.subToken.value && now - c.subToken.ts < CFG_CACHE_TTL_MS) return c.subToken.value;
+  const val = await env.KV.get(KV_KEYS.SUB_TOKEN);
+  if (val) c.subToken = { ts: now, value: val };
+  return val;
+}
+async function putSubTokenCached(env, token) {
+  await env.KV.put(KV_KEYS.SUB_TOKEN, token);
+  getKvCache(env).subToken = { ts: Date.now(), value: token };
 }
 
 /* ============================================================================
@@ -400,7 +423,7 @@ export default {
       }
       if (path === '/health') {
         if (method !== 'GET' && method !== 'HEAD') return textResp('Method Not Allowed', 405);
-        const [wg, mq, pool, lastRefresh] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json')]);
+        const [wg, mq, pool, lastRefresh] = await Promise.all([getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE), env.KV.get(KV_KEYS.POOL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json')]);
         const wgReady = isValidWgCred(wg), mqReady = isValidMasqueCred(mq);
         const poolCount = Array.isArray(pool?.nodes) ? pool.nodes.length : 0;
         const poolAgeMin = pool?.ts ? Math.round((Date.now() - pool.ts) / 60000) : null;
@@ -502,13 +525,13 @@ export default {
     ctx.waitUntil((async () => {
       const notes = []; let hadError = false;
       try {
-        const [wg, mq] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json')]);
+        const [wg, mq] = await Promise.all([getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE)]);
         if (!isValidWgCred(wg)) {
-          try { await env.KV.put(KV_KEYS.WG, JSON.stringify(await registerWireGuard(env))); notes.push('WireGuard 凭证缺失，已自动补注册。'); }
+          try { await putKvCredCached(env, KV_KEYS.WG, await registerWireGuard(env)); notes.push('WireGuard 凭证缺失，已自动补注册。'); }
           catch (e) { hadError = true; notes.push(`WG 补注册失败: ${e.message}`); console.error('[WarpGate cron wg]', e?.message || e); }
         }
         if (!isValidMasqueCred(mq)) {
-          try { await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(await registerMasque(env))); notes.push('MASQUE 凭证缺失，已自动补注册。'); }
+          try { await putKvCredCached(env, KV_KEYS.MASQUE, await registerMasque(env)); notes.push('MASQUE 凭证缺失，已自动补注册。'); }
           catch (e) { hadError = true; notes.push(`MASQUE 补注册失败: ${e.message}`); console.error('[WarpGate cron mq]', e?.message || e); }
         }
         try { await refreshPool(env); }
@@ -541,7 +564,7 @@ export default {
     ctx.waitUntil((async () => {
       try {
         if (cmd === 'status') {
-          const [wg, mq, pool, settings, audit] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), getSettings(env, ''), env.KV.get(KV_KEYS.AUDIT, 'json')]);
+          const [wg, mq, pool, settings, audit] = await Promise.all([getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE), env.KV.get(KV_KEYS.POOL, 'json'), getSettings(env, ''), env.KV.get(KV_KEYS.AUDIT, 'json')]);
           await sendMail(env, {
             subject: `[${APP_NAME}] 状态回复`,
             text: [`${APP_NAME} v${APP_VERSION}`, `时间：${new Date().toISOString()}`, `WARP 载体：WG=${isValidWgCred(wg) ? '就绪' : '缺'} | MASQUE=${isValidMasqueCred(mq) ? '就绪' : '缺'} | 批次 #${settings.seedEpoch}`, `OpenGate 池：${Array.isArray(pool?.nodes) ? pool.nodes.length : 0} 节点 (存活 ${pool?.tcpAlive || 0}/${pool?.tcpProbed || 0})`, `最近拉取：${audit ? `${audit.time} | ${audit.ip} | ${audit.ua}` : '暂无'}`].join('\n'),
@@ -589,8 +612,20 @@ function ensureSec1P256(keyB64) {
     return bytesToB64(derWrap(0x30, body));
   } catch { return clean; }
 }
-function isValidB64(s) { if (typeof s !== 'string' || s.length < 16) return false; try { atob(s); return true; } catch { return false; } }
-function isValidWgCred(c) { return Boolean(c && isValidB64(c.privateKey) && isValidB64(c.peerPublicKey) && typeof c.ipv4 === 'string' && c.ipv4.includes('.')); }
+function b64ByteLen(s) {
+  if (typeof s !== 'string' || s.length < 16) return -1;
+  try { return atob(s.trim()).length; } catch { return -1; }
+}
+function isValidB64(s) { return b64ByteLen(s) > 0; }
+function wgCredError(c) {
+  if (!c || typeof c !== 'object') return 'WireGuard 凭证为空';
+  const privLen = b64ByteLen(c.privateKey);
+  if (privLen !== 32) return privLen === 121 ? 'WireGuard 私钥误填为 121 字节 MASQUE P-256 私钥' : `WireGuard 私钥必须是 32 字节 base64（当前 ${privLen < 0 ? '非法' : privLen + ' 字节'}）`;
+  if (!isValidB64(c.peerPublicKey)) return 'WireGuard 服务端公钥无效';
+  if (typeof c.ipv4 !== 'string' || !c.ipv4.includes('.')) return 'WireGuard IPv4 地址无效';
+  return '';
+}
+function isValidWgCred(c) { return !wgCredError(c); }
 function isValidMasqueCred(c) {
   const pub = normalizePemKey(c?.peerPublicKey);
   return Boolean(c && typeof c.privateKey === 'string' && normalizePemKey(c.privateKey).length > 32 && pub.length > 32 && pub !== DEFAULT_WG_PEER_PUB && typeof c.ipv4 === 'string' && c.ipv4.includes('.'));
@@ -651,11 +686,19 @@ async function cfRegPost(bodyObj, env) {
 }
 async function registerWireGuard(env) {
   const keys = await generateX25519Pair();
-  const { obj } = await cfRegPost({ key: keys.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() }, env);
+  const { obj, ep } = await cfRegPost({ key: keys.publicKey, key_type: 'curve25519', tunnel_type: 'wireguard', fcm_token: '', install_id: '', locale: 'en_US', model: 'PC', os_version: '', serial_number: bytesToHex(crypto.getRandomValues(new Uint8Array(8))), tos: new Date().toISOString() }, env);
+  if (!obj.warp_enabled && obj.id && obj.token) {
+    try {
+      const headers = { 'User-Agent': ep.ua, 'Content-Type': 'application/json; charset=UTF-8', Authorization: `Bearer ${obj.token}` };
+      if (ep.clientVer) headers['CF-Client-Version'] = ep.clientVer;
+      await fetchWithTimeout(`${ep.base}/${ep.ver}/reg/${obj.id}`, { method: 'PATCH', headers, body: JSON.stringify({ warp_enabled: true }) });
+    } catch { }
+  }
   const peer = obj?.config?.peers?.[0] || {}, addrs = obj?.config?.interface?.addresses || {};
   let resArr = [0, 0, 0]; try { const b = b64ToBytes(obj?.config?.client_id || ''); if (b.length >= 3) resArr = [b[0], b[1], b[2]]; } catch { }
   const cred = { deviceId: obj.id, token: obj.token, privateKey: keys.privateKey, publicKey: keys.publicKey, peerPublicKey: peer.public_key || DEFAULT_WG_PEER_PUB, ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', reserved: resArr, updatedAt: new Date().toISOString() };
-  if (!isValidWgCred(cred)) throw new Error('注册返回的 WireGuard 凭证不完整');
+  const wgErr = wgCredError(cred);
+  if (wgErr) throw new Error(`注册返回的 WireGuard 凭证不完整：${wgErr}`);
   return cred;
 }
 async function registerMasque(env) {
@@ -675,14 +718,14 @@ async function registerMasque(env) {
   }
   if (!patchRes || !patchRes.ok) throw new Error(`MASQUE 升级失败 HTTP ${patchRes ? patchRes.status : 'unknown'}`);
   const patchJson = await patchRes.json(), resObj = patchJson.result || patchJson, peer = resObj?.config?.peers?.[0] || {}, addrs = resObj?.config?.interface?.addresses || {};
-  const cred = { deviceId: obj.id, token: obj.token, privateKey: ec.privateKey, publicKey: normalizePemKey(ec.publicKey), peerPublicKey: normalizePemKey(peer.public_key || ''), ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', updatedAt: new Date().toISOString() };
+  const cred = { deviceId: obj.id, token: obj.token, privateKey: ec.privateKey, publicKey: normalizePemKey(ec.publicKey), peerPublicKey: normalizePemKey(peer.public_key || DEFAULT_MASQUE_PEER_PUB), ipv4: addrs.v4 || '172.16.0.2', ipv6: addrs.v6 || '2606:4700:110:8a36:df95:1040:59f4:597c', updatedAt: new Date().toISOString() };
   if (!isValidMasqueCred(cred)) throw new Error('注册返回的 MASQUE 凭证缺少有效的服务端公钥');
   return cred;
 }
 async function handleWarpRegister(env, type) {
   const result = {}, pending = getPending(env);
-  if (type === 'all' || type === 'wg') { if (!pending.wg) pending.wg = registerWireGuard(env).finally(() => { pending.wg = null; }); const wg = await pending.wg; await env.KV.put(KV_KEYS.WG, JSON.stringify(wg)); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
-  if (type === 'all' || type === 'masque') { if (!pending.masque) pending.masque = registerMasque(env).finally(() => { pending.masque = null; }); const mq = await pending.masque; await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(mq)); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
+  if (type === 'all' || type === 'wg') { if (!pending.wg) pending.wg = registerWireGuard(env).finally(() => { pending.wg = null; }); const wg = await pending.wg; await putKvCredCached(env, KV_KEYS.WG, wg); result.wg = { deviceId: wg.deviceId.slice(0, 8), ipv4: wg.ipv4 }; }
+  if (type === 'all' || type === 'masque') { if (!pending.masque) pending.masque = registerMasque(env).finally(() => { pending.masque = null; }); const mq = await pending.masque; await putKvCredCached(env, KV_KEYS.MASQUE, mq); result.masque = { deviceId: mq.deviceId.slice(0, 8), ipv4: mq.ipv4 }; }
   return jsonResp({ ok: true, result });
 }
 
@@ -1138,7 +1181,7 @@ async function canSendCronAlert(env) { const prev = await env.KV.get(KV_KEYS.LAS
 
 async function buildBackupObject(env, selfHost) {
   const [wg, masque, settings, subToken, bans, pins] = await Promise.all([
-    env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'),
+    getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE),
     getSettings(env, selfHost), getOrCreateSubToken(env),
     getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
   ]);
@@ -1235,7 +1278,7 @@ async function hmacSign(message, secret) { const enc = new TextEncoder(), key = 
 
 async function handleStatus(env, url, adminPath) {
   const [wg, masque, pool, settings, subToken, audit, lastBackup, lastRefresh, weekly, bans, pins] = await Promise.all([
-    env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'),
+    getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE), env.KV.get(KV_KEYS.POOL, 'json'),
     getSettings(env, url.hostname), getOrCreateSubToken(env), env.KV.get(KV_KEYS.AUDIT, 'json'),
     env.KV.get(KV_KEYS.LAST_BACKUP_MAIL, 'json'), env.KV.get(KV_KEYS.REFRESH_META, 'json'),
     env.KV.get(KV_KEYS.WEEKLY, 'json'),
@@ -1265,7 +1308,7 @@ async function handleDiag(request, env, selfHost) {
   const cf = /** @type {any} */ (request).cf || {}, checks = [];
   try { const t0 = Date.now(); await Promise.all([generateX25519Pair(), generateP256Pair()]); checks.push({ name: 'Web Crypto (X25519 + P-256)', ok: true, detail: `支持正常 (${Date.now() - t0} ms)` }); } catch (e) { checks.push({ name: 'Web Crypto (X25519 + P-256)', ok: false, detail: e.message }); }
   try { const t0 = Date.now(), val = String(Date.now()); await env.KV.put('obs:diag:ping', val, { expirationTtl: 60 }); const got = await env.KV.get('obs:diag:ping'); checks.push({ name: 'KV 读写与延迟', ok: got === val, detail: got === val ? `读写一致 (${Date.now() - t0} ms)` : '读取不一致' }); } catch (e) { checks.push({ name: 'KV 读写与延迟', ok: false, detail: e.message }); }
-  const [wg, mq, pool, pins, bans] = await Promise.all([env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'), env.KV.get(KV_KEYS.POOL, 'json'), getList(env, KV_KEYS.PIN_LIST), getList(env, KV_KEYS.BAN_LIST)]);
+  const [wg, mq, pool, pins, bans] = await Promise.all([getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE), env.KV.get(KV_KEYS.POOL, 'json'), getList(env, KV_KEYS.PIN_LIST), getList(env, KV_KEYS.BAN_LIST)]);
   checks.push({ name: 'WARP 载体凭证', ok: isValidWgCred(wg) || isValidMasqueCred(mq), detail: `WG=${isValidWgCred(wg) ? '就绪' : '缺'} · MASQUE=${isValidMasqueCred(mq) ? '就绪' : '缺'}` });
   const pLen = Array.isArray(pool?.nodes) ? pool.nodes.length : 0;
   checks.push({ name: 'OpenGate 落地池', ok: pLen > 0, detail: pLen > 0 ? `${pLen} 节点 · 来源=${pool.source || 'worker'} · 存活 ${pool.tcpAlive || 0}/${pool.tcpProbed || 0} · 置顶${pins.length}/拉黑${bans.length}` : '缓存为空（启用自动降级 WARP-only）' });
@@ -1282,10 +1325,10 @@ async function handleImport(request, env, selfHost) {
   const body = await safeJson(request); if (body === null) return jsonResp({ error: '无效或过大的 JSON' }, 400);
   const data = body?.backup || body; if (!data || typeof data !== 'object') return jsonResp({ error: '无效的 JSON 对象' }, 400);
   const imported = [];
-  if (data.wg !== undefined && data.wg !== null) { if (!isValidWgCred(data.wg)) return jsonResp({ error: 'WireGuard 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.WG, JSON.stringify(data.wg)); imported.push('wg'); }
-  if (data.masque !== undefined && data.masque !== null) { const cleanMq = { ...data.masque, privateKey: ensureSec1P256(data.masque.privateKey), peerPublicKey: normalizePemKey(data.masque.peerPublicKey) }; if (!isValidMasqueCred(cleanMq)) return jsonResp({ error: 'MASQUE 凭证校验失败' }, 400); await env.KV.put(KV_KEYS.MASQUE, JSON.stringify(cleanMq)); imported.push('masque'); }
+  if (data.wg !== undefined && data.wg !== null) { const wgErr = wgCredError(data.wg); if (wgErr) return jsonResp({ error: wgErr }, 400); await putKvCredCached(env, KV_KEYS.WG, data.wg); imported.push('wg'); }
+  if (data.masque !== undefined && data.masque !== null) { const cleanMq = { ...data.masque, privateKey: ensureSec1P256(data.masque.privateKey), peerPublicKey: normalizePemKey(data.masque.peerPublicKey || DEFAULT_MASQUE_PEER_PUB) }; if (!isValidMasqueCred(cleanMq)) return jsonResp({ error: 'MASQUE 凭证校验失败' }, 400); await putKvCredCached(env, KV_KEYS.MASQUE, cleanMq); imported.push('masque'); }
   if (data.settings && typeof data.settings === 'object') { await env.KV.put(KV_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(data.settings, selfHost))); invalidateCfgCache(env, 'settings'); imported.push('settings'); }
-  if (typeof data.subToken === 'string' && /^[a-f0-9]{16,64}$/i.test(data.subToken)) { await env.KV.put(KV_KEYS.SUB_TOKEN, data.subToken); imported.push('subToken'); }
+  if (typeof data.subToken === 'string' && /^[a-f0-9]{16,64}$/i.test(data.subToken)) { await putSubTokenCached(env, data.subToken); imported.push('subToken'); }
   if (Array.isArray(data.bans)) { await env.KV.put(KV_KEYS.BAN_LIST, JSON.stringify([...new Set(data.bans.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_BANS))); invalidateCfgCache(env, KV_KEYS.BAN_LIST); imported.push('bans'); }
   if (Array.isArray(data.pins)) { await env.KV.put(KV_KEYS.PIN_LIST, JSON.stringify([...new Set(data.pins.map(normalizeListEntry).filter(Boolean))].slice(0, MAX_PINS))); invalidateCfgCache(env, KV_KEYS.PIN_LIST); imported.push('pins'); }
   if (!imported.length) return jsonResp({ error: '未检测到有效导入字段' }, 400);
@@ -1336,8 +1379,8 @@ function sanitizeProbeUrl(raw, selfHost) {
     return u.toString();
   } catch { return DEFAULT_PROBE_URL; }
 }
-async function getOrCreateSubToken(env) { let t = await env.KV.get(KV_KEYS.SUB_TOKEN); if (!t) t = await resetSubToken(env); return t; }
-async function resetSubToken(env) { const t = bytesToHex(crypto.getRandomValues(new Uint8Array(24))); await env.KV.put(KV_KEYS.SUB_TOKEN, t); return t; }
+async function getOrCreateSubToken(env) { let t = await getSubTokenCached(env); if (!t) t = await resetSubToken(env); return t; }
+async function resetSubToken(env) { const t = bytesToHex(crypto.getRandomValues(new Uint8Array(24))); await putSubTokenCached(env, t); return t; }
 async function getSettings(env, selfHost) {
   const c = getKvCache(env), key = String(selfHost || ''), now = Date.now(), cached = c.settings.get(key);
   if (cached && now - cached.ts < CFG_CACHE_TTL_MS) return cached.data;
@@ -1354,7 +1397,7 @@ function ccFlag(cc) { return /^[A-Z]{2}$/.test(cc) ? String.fromCodePoint(cc.cha
 
 async function buildSubscriptionPlan(env, url, opts = {}) {
   let [wg, masque, pool, settings, bans, pins] = await Promise.all([
-    env.KV.get(KV_KEYS.WG, 'json'), env.KV.get(KV_KEYS.MASQUE, 'json'),
+    getKvCredCached(env, KV_KEYS.WG), getKvCredCached(env, KV_KEYS.MASQUE),
     env.KV.get(KV_KEYS.POOL, 'json'), getSettings(env, url.hostname),
     getList(env, KV_KEYS.BAN_LIST), getList(env, KV_KEYS.PIN_LIST),
   ]);
@@ -1486,7 +1529,7 @@ async function handleSubPreview(env, url) {
 async function handleSub(request, env, url, ctx) {
   const token = url.searchParams.get('token') || '';
   if (!/^[a-f0-9]{16,64}$/i.test(token)) return textResp('Not Found', 404);
-  const storedToken = await env.KV.get(KV_KEYS.SUB_TOKEN);
+  const storedToken = await getSubTokenCached(env);
   if (!storedToken || !(await timingSafeEqualStr(token, storedToken))) return textResp('Not Found', 404);
 
   let plan;
